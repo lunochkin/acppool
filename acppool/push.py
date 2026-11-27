@@ -80,7 +80,7 @@ class App:
         """What a job's brief begins with when the worker's context was cleared while it held the job."""
         return "Your context was cleared while you held this job. Check where it stands, then carry on.\n\n"
 
-    def interrupted(self, job: dict) -> str:
+    def interrupted(self, job: dict, worker: str) -> str:
         """What a worker is sent when the turn it ran on its job was cut off (a crash, a restart, a session that could not
         be resumed); "" leaves it stopped, for the human to carry it on."""
         return ""
@@ -219,7 +219,7 @@ def advance(app: App, name: str) -> str:
             return ""
         job = w["job"]
         if job and job.get("taken") and (a.get("turn") or {}).get("stop") == "interrupted":  # never a job's end
-            if (text := app.interrupted(job)) and send(app, name, text, {"kind": job["kind"], "name": job["name"],
+            if (text := app.interrupted(job, name)) and send(app, name, text, {"kind": job["kind"], "name": job["name"],
                                                                           "run": w.get("run") or app.run_of(job)}):
                 app.record("resume", name, "its turn was cut off; carried on", job)
                 return "resume"

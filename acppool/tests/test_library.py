@@ -141,9 +141,9 @@ class Library(unittest.TestCase):
             p[w]["job"]["taken"], p[w]["run"] = pool.now(), "a"
         self.assertEqual(push.advance(app, w), "")  # by default it waits for the human
         self.assertEqual(pool.status(store.read()[w], sup.agents()[w]), "stopped")
-        app.interrupted = lambda job: f"Carry on with {job['name']}."
+        app.interrupted = lambda job, worker: f"Carry on with {job['name']}, {worker}."
         self.assertEqual(push.advance(app, w), "resume")
-        self.assertEqual(sup.sent[-1], ("prompt", {"name": "w", "text": "Carry on with a.", "job": {"kind": "job", "name": "a", "run": "a"}}))
+        self.assertEqual(sup.sent[-1], ("prompt", {"name": "w", "text": "Carry on with a, w.", "job": {"kind": "job", "name": "a", "run": "a"}}))
 
     def test_what_waits_on_the_human_has_a_key_each_new_ask_changes(self):
         from acppool.needs import fresh, needs
