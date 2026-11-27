@@ -1,0 +1,196 @@
+"""acppool's parts on their own, with no agent running: the store, the push, the controls, the needs, the MCP tools."""
+
+import json
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+
+class Library(unittest.TestCase):
+    """The library on its own: a memory or SQLite store, a fake supervisor, the simplest app."""
+
+    def test_it_imports_only_the_standard_library_and_itself(self):
+        import ast
+        for f in sorted(Path(__file__).resolve().parent.parent.glob("*.py")):
+            for node in ast.walk(ast.parse(f.read_text())):
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                    [node.module] if isinstance(node, ast.ImportFrom) and node.module and not node.level else []
+                for n in names:
+                    top = n.split(".")[0]
+                    self.assertTrue(top == "acppool" or top in sys.stdlib_module_names, f"{f.name} imports {n}")
+
+    def test_its_mcp_server_asks_and_waits_for_the_agent_it_serves(self):
+        import io
+        import os
+        from unittest import mock
+        from acppool import mcp, pool as lib
+        store = lib.MemoryStore()
+        lib.join(store, set(), "/x", "claude", ["w"])
+        seen = []
+        tools = [mcp.Tool("echo", "says it back", {"type": "object"}, lambda me, a: print(me) or a["text"])]
+        tools += mcp.pool_tools(store, on_ask=lambda me, q: seen.append((me, q["text"])))
+        msgs = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}, {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}]
+        calls = [("echo", {"text": "hi"}), ("echo", {}), ("ask", {"question": "which?", "options": ["a", "b"], "recommend": "b"}),
+                 ("ask", {"question": "", "options": ["a"], "recommend": "C"}), ("wait", {"pid": os.getpid(), "what": "a run"}),
+                 ("wait", {"pid": "x", "what": "no"}), ("nope", {})]
+        msgs += [{"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": n, "arguments": a}} for i, (n, a) in enumerate(calls, 2)]
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"ACPPOOL_AGENT": "w"}):
+            mcp.serve(tools, "pool", stdin=io.StringIO("".join(json.dumps(m) + "\n" for m in msgs)), stdout=out)
+        got = [json.loads(x) for x in out.getvalue().splitlines()]
+        self.assertEqual(got[0]["result"]["serverInfo"]["name"], "pool")
+        self.assertEqual([t["name"] for t in got[1]["result"]["tools"]], ["echo", "ask", "wait"])
+        res = [(not r["result"]["isError"], r["result"]["content"][0]["text"]) for r in got[2:]]
+        self.assertEqual([ok for ok, _ in res], [True, False, True, False, True, False, False])
+        self.assertEqual(res[0][1], "w\nhi")  # what a tool prints joins its answer, never the protocol's stdout
+        self.assertIn("missing the argument", res[1][1])
+        w = store.read()["w"]
+        self.assertEqual((w["question"]["text"], w["question"]["recommend"]), ("which?", "B"))
+        self.assertEqual(seen, [("w", "which?")])
+        self.assertEqual((w["waiting"]["pid"], w["waiting"]["what"]), (os.getpid(), "a run"))
+
+    def test_sessions_index_a_log_by_opaque_jobs_and_find_one_to_resume(self):
+        from acppool import sessions
+        logs = Path(tempfile.mkdtemp(prefix="acppool-"))
+        self.addCleanup(shutil.rmtree, logs, True)
+        f = logs / "w.jsonl"
+        lines = [{"kind": "session", "session": "s1", "why": "start", "cwd": "/a", "agent": "x"},
+                 {"kind": "prompt", "text": "go", "job": {"kind": "anything", "name": "j1"}},
+                 {"kind": "turn", "stop": "end_turn"},
+                 {"kind": "session", "session": "s2", "why": "run", "cwd": "/a", "agent": "x", "previous": "s1"}]
+        f.write_text("".join(json.dumps({"at": f"2026-11-27T10:00:0{i}+00:00", **e}) + "\n" for i, e in enumerate(lines)))
+        got = sessions.sessions(logs, "w")
+        self.assertEqual([(x["session"], x["why"], [j["name"] for j in x["jobs"]]) for x in got], [("s1", "start", ["j1"]), ("s2", "run", [])])
+        self.assertTrue((logs / ".index" / "w.json").exists())
+        self.assertEqual([e["kind"] for e in sessions.read(logs, "w", got[0])], ["session", "prompt", "turn"])
+        live = {"w": {"session": "s2", "cwd": "/a", "agent": "x"}}
+        self.assertEqual(sessions.resumable(logs, "j1", "w", live)["session"], "s1")
+        self.assertIsNone(sessions.resumable(logs, "j1", "w", {**live, "v": {"session": "s1"}}))  # another agent's now
+        self.assertIsNone(sessions.resumable(logs, "j1", "w", {"w": {**live["w"], "cwd": "/b"}}))  # another folder
+        f.unlink()
+        f.write_text(json.dumps({"at": "2026-11-27T11:00:00+00:00", "kind": "session", "session": "s9", "why": "start"}) + "\n")
+        self.assertEqual([x["session"] for x in sessions.sessions(logs, "w")], ["s9"])  # a log made again starts afresh
+
+    def test_the_push_runs_on_any_store_and_the_simplest_app(self):
+        from acppool import pool, push
+
+        class Supervisor:
+            def __init__(self):
+                self.sent, self.state = [], {"w": {"state": "idle"}}
+
+            def call(self, op, **args):
+                self.sent.append((op, args))
+                return {}
+
+            def agents(self):
+                return self.state
+
+        sup, store = Supervisor(), pool.MemoryStore()
+        app = push.App(store, sup)
+        w = pool.join(store, set(), "/x", names=["w"])
+        pool.queue(store, w, "job", "a", note="first")
+        pool.queue(store, w, "job", "b")
+        self.assertEqual(push.advance(app, w), "job")
+        self.assertEqual(sup.sent[-1], ("prompt", {"name": "w", "text": push.SEP + "a", "job": {"kind": "job", "name": "a", "run": "a"}}))
+        self.assertEqual(store.read()[w]["job"]["note"], "first")  # the app's own fields, carried as given
+        self.assertEqual(push.advance(app, w), "job")  # one turn, its own run: the next job in a fresh session
+        self.assertEqual([op for op, _ in sup.sent], ["prompt", "reset", "prompt"])
+        self.assertEqual(store.read()[w]["run"], "b")
+        pool.message(store, w, "hi")
+        self.assertEqual(push.advance(app, w), "messages")
+        self.assertEqual(store.read()[w]["inbox"], [])
+        self.assertEqual(sup.sent[-1][1]["text"], "Message from the pool: hi")
+        # the push's loop, on its own thread: what is queued goes out without anyone calling advance
+        import threading
+        pool.queue(store, w, "job", "c")
+        stop, errors = threading.Event(), []
+        t = threading.Thread(target=push.run, args=(lambda: app, 0.01, stop, errors.append))
+        t.start()
+        self.addCleanup(stop.set)
+        for _ in range(200):
+            if store.read()[w]["run"] == "c":
+                break
+            time.sleep(0.01)
+        stop.set()
+        t.join(1)
+        self.assertEqual((store.read()[w]["run"], errors, t.is_alive()), ("c", [], False))
+
+    def test_what_waits_on_the_human_has_a_key_each_new_ask_changes(self):
+        from acppool.needs import fresh, needs
+        q = {"text": "Which? (A) one (B) two. I recommend B", "at": "t1", "answer": None, "options": []}
+        members = [{"name": "a", "status": "asking", "question": q, "live": {}},
+                   {"name": "b", "status": "approve", "question": None, "live": {"since": "s", "permission": {"tool": "Bash", "options": [{"id": "y", "name": "Allow"}]}}},
+                   {"name": "c", "status": "replied", "question": None, "live": {"turn": {"began": "b1"}}},
+                   {"name": "d", "status": "working", "question": None, "live": {}}]
+        got = needs(members, lambda n: f"{n} said")
+        self.assertEqual([(x["kind"], x["key"]) for x in got], [("ask", "a|ask|t1"), ("permit", "b|permit|s"), ("turn", "c|turn|b1")])
+        self.assertEqual((got[0]["options"], got[0]["recommend"]), ([("A", "one"), ("B", "two.")], "B"))
+        self.assertEqual((got[1]["options"], got[2]["text"]), ([("y", "Allow")], "c said"))
+        self.assertEqual([x["key"] for x in fresh(got, {"a|ask|t1"})], ["b|permit|s", "c|turn|b1"])
+
+    def test_the_controls_give_clear_reset_and_end_on_the_simplest_app(self):
+        from acppool import control, pool, push
+
+        class Supervisor:
+            def __init__(self):
+                self.sent = []
+
+            def call(self, op, **args):
+                self.sent.append(op)
+                return {}
+
+            def agents(self):
+                return {"w": {"state": "idle"}}
+
+        sup, store = Supervisor(), pool.MemoryStore()
+        app = push.App(store, sup)
+        w = pool.join(store, set(), "/x", names=["w"])
+        app.job_over = lambda job, worker: bool(job.get("ended"))  # a job the human ends
+        self.assertEqual(control.give(app, w, {"kind": "talk", "name": "t"}), 0)
+        self.assertEqual(control.give(app, w, {"kind": "job", "name": "j"}), 1)
+        self.assertEqual(sup.sent, ["prompt"])
+        control.clear(app, w)
+        self.assertEqual(sup.sent, ["prompt", "reset"])  # as /clear: nothing sent
+        self.assertTrue(store.read()[w]["job"]["await"])
+        self.assertTrue(store.read()[w]["job"]["brief"].startswith("Your context was cleared"))
+        control.say(app, w, "go on")
+        self.assertEqual(sup.sent[-1], "prompt")  # the held job, with what the human said
+        self.assertEqual(control.end(app, w), "w: t ended")
+        self.assertEqual(store.read()[w]["job"]["name"], "j")  # the next, given at the end of the turn
+        self.assertEqual(control.reset(app, w), "w: reset, j back to the pool")
+        self.assertEqual((store.read()[w]["job"], store.read()[w]["queue"]), (None, []))
+        with self.assertRaisesRegex(ValueError, "holds no job"):
+            control.takeback(app, w)
+
+    def test_a_sqlite_store_writes_a_change_whole_or_not_at_all(self):
+        from acppool import pool
+        d = Path(tempfile.mkdtemp(prefix="acppool-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        store = pool.SqliteStore(d / "pool.db")
+        w = pool.join(store, set(), "/x", names=["w"])
+        with self.assertRaises(RuntimeError), store.changing() as p:
+            p[w]["held"] = True
+            raise RuntimeError
+        self.assertNotIn("held", store.read()[w])
+        pool.hold(store, w, True)
+        self.assertTrue(pool.SqliteStore(d / "pool.db").read()[w]["held"])
+
+
+class AskSeveral(unittest.TestCase):
+    """Several questions go in one ask, answered together; one alone is asked as one."""
+
+    def test_questions_parse_and_check(self):
+        from acppool.mcp import questions
+        qs = [{"question": "a?", "options": ["x", "y"], "recommend": "B"}, {"question": "b?"}]
+        text, options, rec, parts = questions({"question": "the context", "questions": qs})
+        self.assertEqual((text, options, rec), ("the context", [], None))
+        self.assertEqual(parts, [{"text": "a?", "options": ["x", "y"], "recommend": "B"}, {"text": "b?", "options": [], "recommend": None}])
+        self.assertEqual(questions({"question": "ctx", "questions": qs[:1]}), ("ctx\n\na?", ["x", "y"], "B", []))
+        with self.assertRaises(ValueError):
+            questions({"question": "", "questions": [{"question": "a?", "options": ["x"], "recommend": "C"}, {"question": "b?"}]})
+        with self.assertRaises(ValueError):
+            questions({"question": "ctx", "options": ["x"], "questions": qs})

@@ -1,0 +1,174 @@
+"""The supervisor's event logs cut into sessions, and a session folded into its turns. A session begins at its
+`session` line, which says why (start, clear, run, lost, resume) and the folder and agent it can be resumed in; a job's
+prompt names the job, which is the app's: its name and anything else, as the app sent it. Each log is indexed once,
+then only what was appended (the index beside it, in `.index/`), so an app reads one session without its log's whole
+history."""
+
+import datetime
+import json
+import os
+import threading
+from pathlib import Path
+
+ISO = "%Y-%m-%dT%H:%M:%S"
+
+
+def local(at: str) -> str:
+    """The supervisor's stamp as local time, to the second, without the offset."""
+    return datetime.datetime.fromisoformat(at).astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+
+
+def _mark(logs: Path, name: str) -> dict:
+    try:
+        return json.loads((logs / ".index" / f"{name}.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _keep(logs: Path, name: str, mark: dict) -> None:
+    d = logs / ".index"
+    d.mkdir(exist_ok=True)
+    tmp = d / f"{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp.write_text(json.dumps(mark))
+    tmp.replace(d / f"{name}.json")
+
+
+def sessions(logs: Path, name: str) -> list[dict]:
+    """The worker's sessions, oldest first: each its id, why and when it began, its folder and agent, its byte span in
+    the log (`end` None for the one still running) and the jobs prompted in it. A log from before sessions were cut
+    begins with one that says nothing of itself."""
+    f = logs / f"{name}.jsonl"
+    if not f.exists():
+        return []
+    st = f.stat()
+    mark = _mark(logs, name)
+    if mark.get("ino") != st.st_ino or st.st_size < mark["offset"]:  # a log made again for a new agent of the same name
+        mark = {"offset": 0, "sessions": []}
+    size = st.st_size
+    if size == mark["offset"]:
+        return mark["sessions"]
+    with f.open("rb") as fh:
+        fh.seek(mark["offset"])
+        data = fh.read()
+    end = data.rfind(b"\n") + 1  # a line still being written waits for the next read
+    out, pos = mark["sessions"], mark["offset"]
+    for line in data[:end].split(b"\n")[:-1]:
+        at, pos = pos, pos + len(line) + 1
+        if not (b'"kind": "session"' in line or b'"kind": "resumed"' in line or (b'"kind": "prompt"' in line and b'"job": {' in line)):
+            if not out:
+                out.append({"session": "", "why": "", "at": "", "start": at, "end": None, "jobs": []})
+            continue
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if e["kind"] == "session":
+            if out:
+                out[-1]["end"] = at
+            out.append({"session": e.get("session") or "", "why": e.get("why") or ("lost" if e.get("lost") else "clear" if e.get("previous") else "start"),
+                        "at": local(e["at"]), "cwd": e.get("cwd", ""), "agent": e.get("agent", ""), "start": at, "end": None, "jobs": []})
+            continue
+        if not out:
+            out.append({"session": "", "why": "", "at": local(e["at"]), "start": at, "end": None, "jobs": []})
+        if e["kind"] == "resumed" and not out[-1]["session"]:
+            out[-1]["session"] = e.get("session") or ""
+        elif e["kind"] == "prompt":
+            out[-1]["jobs"].append({**e["job"], "at": local(e["at"])})
+    _keep(logs, name, {"ino": st.st_ino, "offset": mark["offset"] + end, "sessions": out})
+    return out
+
+
+def read(logs: Path, name: str, s: dict) -> list[dict]:
+    """The events of one session, from its log."""
+    f = logs / f"{name}.jsonl"
+    with f.open("rb") as fh:
+        fh.seek(s["start"])
+        data = fh.read(s["end"] - s["start"]) if s["end"] is not None else fh.read()
+    if s["end"] is None:
+        data = data[:data.rfind(b"\n") + 1]
+    out = []
+    for line in data.splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def all_sessions(logs: Path) -> list[dict]:
+    """Every log's sessions, each with the worker whose log holds it, in the order they began."""
+    names = sorted(f.stem for f in logs.glob("*.jsonl")) if logs.exists() else []
+    return sorted(({**s, "worker": n} for n in names for s in sessions(logs, n)), key=lambda s: s["at"])
+
+
+def of_job(logs: Path, name: str) -> list[dict]:
+    """The sessions a job, by its name, was prompted in, and those that took them up again later, oldest first."""
+    every = all_sessions(logs)
+    ids = {s["session"] for s in every if s["session"] and any(j.get("name") == name for j in s["jobs"])}
+    return [s for s in every if s["session"] in ids]
+
+
+def resumable(logs: Path, job: str, worker: str, agents: dict[str, dict]) -> dict | None:
+    """The job's latest session, when the worker can take it up again: the same folder and agent, and no agent's
+    session now (its own included, where taking it up changes nothing). Agents as the supervisor's status gives them."""
+    w = agents.get(worker) or {}
+    live = {a.get("session") for a in agents.values()}
+    worked = [s for s in of_job(logs, job) if any(j.get("name") == job for j in s["jobs"])]
+    s = worked[-1] if worked else None
+    if not s or s["session"] in live or s.get("cwd") != w.get("cwd") or s.get("agent") != w.get("agent"):
+        return None
+    return s
+
+
+def unwrapped(output: str) -> str:
+    """An MCP result logged as JSON, before the supervisor kept its text alone: its text blocks."""
+    if not output.startswith('[{"type": "text"'):
+        return output
+    try:
+        return "\n".join(c.get("text", "") for c in json.loads(output))
+    except (json.JSONDecodeError, AttributeError):
+        return output
+
+
+def _step(e: dict, at: str, calls: dict) -> dict | None:
+    """One supervisor event as a step of its turn; a tool's end fills in the step its start made."""
+    k = e["kind"]
+    if k in ("message", "thought") and e.get("text", "").strip():
+        return {"kind": "say" if k == "message" else "thought", "text": e["text"].strip(), "at": at}
+    if k == "plan":
+        return {"kind": "plan", "text": "", "at": at, "entries": e.get("entries") or []}
+    if k == "tool":
+        calls[e["id"]] = {"kind": "tool", "at": at, "text": "", "name": e.get("name") or e.get("tool") or "tool",
+                          "title": e.get("title") or "", "input": e.get("input"), "status": "running"}
+        return calls[e["id"]]
+    if k == "tool_done" and e.get("id") in calls:
+        calls[e["id"]].update(status=e.get("status"), output=unwrapped(e.get("output") or ""), diffs=e.get("diffs") or [],
+                              title=e.get("title") or calls[e["id"]]["title"])
+    elif k == "permission":
+        return {"kind": "sys", "text": f"asks permission: {e.get('tool') or ''}".strip(": "), "at": at}
+    elif k in ("crashed", "failed", "interrupted", "resumed", "cancel"):
+        return {"kind": "sys", "text": k, "at": at}
+    return None
+
+
+def fold(log: list[dict]) -> tuple[list[dict], list[dict]]:
+    """A session's events as its turns (the brief a job's turn was sent, the steps it took, the words it ended on)
+    and what befell the agent between turns."""
+    turns, cur, calls, loose = [], None, {}, []
+    for e in log:
+        at = datetime.datetime.fromisoformat(e["at"]).astimezone().strftime(ISO)
+        if e["kind"] == "prompt":
+            _, _, brief = e.get("text", "").partition("\n\n---\n\n")
+            cur, calls = {"type": "turn", "at": at, "end": None, "stop": None, "brief": brief, "steps": [], "final": "", "after": []}, {}
+            turns.append(cur)
+        elif cur is not None:
+            step = _step(e, at[11:], calls)  # a step shows its time of day; the turn keeps the date
+            if step and cur["end"] and step["kind"] == "sys":  # a crash or a resume after the turn ended stands on its own
+                loose.append({"type": "sys", "at": at, "text": step["text"]})
+            elif step:
+                cur["steps"].append(step)
+            if e["kind"] == "turn":
+                cur["end"], cur["stop"] = at, e.get("stop")
+                if cur["steps"] and cur["steps"][-1]["kind"] == "say":
+                    cur["final"] = cur["steps"].pop()["text"]
+    return turns, loose

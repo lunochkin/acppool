@@ -1,0 +1,244 @@
+"""The human's controls over a worker: give it work, talk to it, answer it, clear, reset, hold, take its job back.
+Each records what it did through the app and moves the worker on (`push.advance`). A refusal is a ValueError, worded
+for the human, the supervisor's included."""
+
+import time
+
+from acppool import pool, push
+from acppool.push import App
+
+
+def supervisor(app: App, op: str, **args) -> dict:
+    try:
+        return app.supervisor.call(op, **args)
+    except RuntimeError as e:
+        raise ValueError(str(e)) from None
+
+
+def _member(app: App, name: str) -> dict:
+    w = app.store.read().get(name)
+    if not w:
+        raise ValueError(f"no worker {name}")
+    return w
+
+
+def _status(app: App, w: dict) -> str:
+    return pool.status(w, app.supervisor.agents().get(w["name"]))
+
+
+def _stop_turn(app: App, name: str) -> None:
+    """A turn running cancelled, and its end waited for."""
+    if (app.supervisor.agents().get(name) or {}).get("state") in ("busy", "asking"):
+        supervisor(app, "cancel", name=name)
+        for _ in range(60):
+            if (app.supervisor.agents().get(name) or {}).get("state") == "idle":
+                break
+            time.sleep(0.25)
+
+
+def give(app: App, name: str, item: dict, why: str = "", said: str = "") -> int:
+    """An item for the worker: its job now when it is free, else queued. Its brief is the item's own, else the app's.
+    Returns its place in the queue, 0 when given now. why says how it came; said, "; "-led, what the human added."""
+    w = _member(app, name)
+    extra = {k: v for k, v in item.items() if k not in ("kind", "name", "brief", "at")}
+    if pool.free(w, app.supervisor.agents().get(name)):
+        pool.assign(app.store, name, item["kind"], item["name"], item.get("brief") or app.brief(item, name), **extra)
+        app.record("assign", name, (why + said).lstrip("; "), item)
+        push.advance(app, name)
+        return 0
+    if _status(app, w) == "gone":
+        raise ValueError(f"{name} is gone; its session ended")
+    place = pool.queue(app.store, name, item["kind"], item["name"], **extra)
+    app.record("queue", name, (why + ", " if why else "") + f"{place} in its queue{said}", item)
+    return place
+
+
+def move(app: App, name: str, item: str, to: str) -> str:
+    """A queued item, or a job given and not sent yet, to another worker."""
+    src = _member(app, name)
+    if src["job"] and src["job"]["name"] == item:
+        if src["job"].get("taken"):
+            raise ValueError(f"{name} has started {item}; stop it first, then give it")
+        found = src["job"]
+        pool.drop_job(app.store, name)
+    else:
+        found = next((x for x in src.get("queue", []) if x["name"] == item), None)
+        if not found:
+            raise ValueError(f"{name} does not hold {item}")
+        pool.unqueue(app.store, name, item)
+    dst = app.store.read().get(to)
+    if not dst or _status(app, dst) == "gone":
+        raise ValueError(f"no worker {to} to move it to")
+    give(app, to, {k: v for k, v in found.items() if k in ("kind", "name", "note", "mode")}, f"moved from {name}")
+    app.record("unqueue", name, f"{item}, moved to {to}")
+    push.advance(app, name)  # its job moved away: the next queued item goes to it
+    return f"{item}: moved from {name} to {to}"
+
+
+def unqueue_one(app: App, name: str, item: str) -> None:
+    pool.unqueue(app.store, name, item)
+    app.record("unqueue", name, item)
+
+
+def reorder(app: App, name: str, item: str, before: str | None) -> None:
+    pool.reorder(app.store, name, item, before)
+
+
+def unqueue(app: App, name: str, item: str) -> None:
+    """The item out of the queue, and everything after it."""
+    gone = pool.cut(app.store, name, item)
+    app.record("unqueue", name, item + (f" and the {len(gone) - 1} after it" if len(gone) > 1 else ""))
+
+
+def answer(app: App, name: str, text: str) -> None:
+    text = text.strip()
+    if not text:
+        raise ValueError("nothing to say")
+    pool.answer(app.store, name, text)
+    app.record("answer", name, text)
+    push.advance(app, name)
+
+
+def say(app: App, name: str, text: str) -> None:
+    text = text.strip()
+    if not text:
+        raise ValueError("nothing to say")
+    _member(app, name)
+    push.deliver(app, name, text)
+    app.record("message", name, text)
+
+
+def carry_on(app: App, name: str, text: str = "") -> None:
+    """A worker stopped on its job, or waiting on a run: tell it to carry on now."""
+    w = app.store.read().get(name) or {}
+    r, job = w.get("waiting"), w.get("job") or {}
+    text = text.strip() or (f"Check on your run now: {r['what']}. If it still runs, call `wait` again and end your turn." if r
+                            else "Go ahead with your job." if job.get("await") else "Carry on with your job.")
+    if r:
+        pool.mark(app.store, name, "waiting", None)
+    push.deliver(app, name, text)
+    app.record("message", name, text)
+
+
+def compact(app: App, name: str) -> str:
+    """Compact now, between jobs, or after its current job."""
+    w = _member(app, name)
+    if _status(app, w) == "idle" and not w["job"]:
+        supervisor(app, "prompt", name=name, text="/compact")
+        pool.mark(app.store, name, "compactedAt", pool.now())
+        app.record("compact", name, f"asked from {app.home}, between jobs")
+        return f"{name}: compacting now"
+    pool.mark(app.store, name, "compactDue", True)
+    app.record("compact", name, "to be compacted after its current job")
+    return f"{name}: compacts after its current job"
+
+
+def clear(app: App, name: str) -> None:
+    """A fresh session: a turn running is cancelled first, a question it waits on withdrawn; a job it held waits for the
+    human's next message, which it is sent with, to carry on from where it stands."""
+    w = _member(app, name)
+    _stop_turn(app, name)
+    supervisor(app, "reset", name=name, why="clear", run=w.get("run") or "")
+    app.record("clear", name, "")
+    if w["question"] and w["question"]["answer"] is None:  # asked in the session just cleared: nobody there to read an answer
+        pool.mark(app.store, name, "question", None)
+        app.record("withdraw", name, "it went with the cleared session")
+    if w["job"] and w["job"].get("taken"):
+        # as Claude Code's /clear: nothing is sent; the job goes with the human's next message (its run is the same, so
+        # nothing clears it again)
+        with app.store.changing() as p:
+            p[name]["job"].pop("taken", None)
+            p[name]["job"]["await"] = True
+            p[name]["job"]["brief"] = app.cleared(p[name]["job"]) + p[name]["job"]["brief"]
+    push.advance(app, name)
+
+
+def reset(app: App, name: str) -> str:
+    """The worker back to a clean start and its job back to the app: a turn running cancelled, a question withdrawn,
+    the app's undoing of the attempt (`App.undo`), its queue emptied, a fresh session."""
+    w = app.store.read().get(name)
+    if not w or not w["job"]:
+        raise ValueError(f"{name} holds no job")
+    job = w["job"]
+    _stop_turn(app, name)
+    logged, said = app.undo(name, w)
+    supervisor(app, "reset", name=name, why="reset")
+    queued = [x["name"] for x in w.get("queue", [])]
+    with app.store.changing() as p:
+        m = p[name]
+        m.update(job=None, queue=[], waiting=None)
+        m.pop("run", None)
+        if m["question"] and m["question"]["answer"] is None:
+            m["question"] = None
+    app.record("reset", name, f"{job['name']} back to {app.home}" + (f", its queue emptied ({', '.join(queued)})" if queued else "") + logged)
+    push.advance(app, name)
+    return f"{name}: reset, {job['name']} back to {app.home}" + said
+
+
+def end(app: App, name: str) -> str:
+    """A job the human ends (`App.ending` says which): over now when the worker is between turns, else once its
+    turn ends."""
+    w = app.store.read().get(name)
+    what = app.ending((w or {}).get("job"), name)
+    if not w["job"].get("taken"):
+        pool.drop_job(app.store, name)
+    else:
+        with app.store.changing() as p:
+            p[name]["job"]["ended"] = True
+    app.record("end", name, what)
+    push.advance(app, name)
+    return f"{name}: {what} ended"
+
+
+def interrupt(app: App, name: str) -> None:
+    """Stop the turn now, and hold it: it gets nothing until released."""
+    pool.hold(app.store, name, True)
+    supervisor(app, "cancel", name=name)
+    app.record("interrupt", name, "")
+
+
+def hold(app: App, name: str, on: bool) -> None:
+    pool.hold(app.store, name, on)
+    app.record("hold" if on else "release", name, "")
+    if not on:
+        push.advance(app, name)
+
+
+def takeback(app: App, name: str) -> str:
+    """Its job back from a worker whose turn has ended (`App.give_back` says what that means for the job), the worker
+    free for its next. Its session keeps what it did."""
+    w = app.store.read().get(name)
+    if not w or not w["job"]:
+        raise ValueError(f"{name} holds no job")
+    if _status(app, w) in ("working", "reading", "approve", "starting"):
+        raise ValueError(f"{name} is mid-turn; stop it first, then take its job back")
+    job = w["job"]
+    app.give_back(name, job)
+    pool.mark(app.store, name, "waiting", None)
+    if job.get("taken"):
+        pool.finish(app.store, name)
+    else:
+        pool.drop_job(app.store, name)
+    app.record("takeback", name, "back to open, held by nobody", job)
+    push.advance(app, name)
+    return f"{job['name']}: taken back from {name}"
+
+
+def permit(app: App, name: str, option: str) -> None:
+    """The human's answer to a permission its agent asks: one of the options it offered."""
+    perm = (app.supervisor.agents().get(name) or {}).get("permission")
+    if not perm:
+        raise ValueError(f"{name} asks no permission")
+    chosen = next((o for o in perm["options"] if o["id"] == option), None)
+    if not chosen:
+        raise ValueError(f"no option {option}")
+    supervisor(app, "answer", name=name, option=option)
+    app.record("permit", name, f"{chosen.get('name') or chosen['id']}: {perm.get('tool') or ''}".strip(": "))
+
+
+def remove(app: App, name: str) -> None:
+    if name in app.supervisor.agents():
+        supervisor(app, "stop", name=name)
+    pool.leave(app.store, name)
+    app.record("leave", name, "")
+

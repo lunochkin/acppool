@@ -1,0 +1,291 @@
+"""Pushing work to the pool's agents: `advance` sends an idle agent what comes next, `deliver` a message at once.
+
+What a job is, and when it ends, is the app's: it says so through an `App`, whose every default is the simplest (a job
+is one turn, each its own run, its brief its name). The pool's job fields this module reads and writes: `brief`,
+`taken` (when it was sent), `await` (held through a clear for the human's next message) and `before` (what the app
+snapshot of its tree before the first attempt). A worker's `run` is the run its session holds."""
+
+import sys
+import threading
+from pathlib import Path
+from typing import Callable, Protocol
+
+from acppool import pool
+from acppool.pool import Store
+
+SEP = "\n\n---\n\n"  # between a job prompt's preamble, its brief and the human's words sent with it
+RECOMPACT = 20 * 60  # seconds: after a compaction, the next waits at least this long
+LOCK = threading.Lock()  # one advance at a time, so two never send one agent two prompts
+
+
+class Supervisor(Protocol):
+    def call(self, op: str, **args) -> dict: ...
+
+    def agents(self) -> dict[str, dict]: ...
+
+
+class App:
+    """What the app decides about its jobs. Subclass it, and override what differs."""
+
+    home = "the pool"  # where the human's messages come from, and where a job goes back to, in the agents' and the log's words
+
+    def __init__(self, store: Store, supervisor: Supervisor):
+        self.store, self.supervisor = store, supervisor
+
+    def message(self, text: str) -> str:
+        """A message from the human, as the agent reads it."""
+        return f"Message from {self.home}: {text}"
+
+    def judge(self, item: dict) -> str:
+        """A queued item, at its turn: "take" it, "keep" it for later, or "drop" it."""
+        return "take"
+
+    def brief(self, item: dict, worker: str) -> str:
+        """The prompt a job is sent with, written when it is taken from the queue."""
+        return item["name"]
+
+    def job_over(self, job: dict, worker: str) -> bool:
+        """Whether a job it was sent is over, once its turn ended."""
+        return True
+
+    def run_of(self, job: dict) -> str:
+        """The run a job belongs to: jobs of one run share a session, a job of another begins a fresh one."""
+        return job["name"]
+
+    def resumable(self, job: dict, worker: str) -> dict | None:
+        """An earlier session to take the job up in, as `acppool.sessions.resumable` finds one; none by default."""
+        return None
+
+    def resumed(self, job: dict) -> str:
+        """What a brief begins with in a session taken up again."""
+        return ""
+
+    def preamble(self, worker: str) -> str:
+        """What each job's prompt begins with, before its brief: the app's standing instructions."""
+        return ""
+
+    def snapshot(self, w: dict) -> dict | None:
+        """The worker's tree before a job's first attempt, kept with the job, so a reset can undo only the attempt's."""
+        return None
+
+    def marks(self, worker: str, preamble: str) -> dict:
+        """Fields to set on the worker once a job is sent."""
+        return {}
+
+    def compact_at(self) -> int:
+        """The share of its context, in percent, past which a worker is compacted between jobs; 0 never."""
+        return 0
+
+    def cleared(self, job: dict) -> str:
+        """What a job's brief begins with when the worker's context was cleared while it held the job."""
+        return "Your context was cleared while you held this job. Check where it stands, then carry on.\n\n"
+
+    def undo(self, worker: str, w: dict) -> tuple[str, str]:
+        """A reset's undoing of the attempt at the worker's job (its files, its item's state); what was undone, as the
+        record says it and as the reply does, each "; "- or ", "-led. Nothing by default."""
+        return "", ""
+
+    def give_back(self, worker: str, job: dict) -> None:
+        """A job taken back from the worker: what that means for its item (open again, held by nobody)."""
+
+    def ending(self, job: dict | None, worker: str) -> str:
+        """What ending the worker's job ends, in words; a ValueError where the human cannot end it."""
+        if not job:
+            raise ValueError(f"{worker} holds no job")
+        return job["name"]
+
+    def record(self, action: str, worker: str, text: str, item: dict | None = None) -> None:
+        """What was done: by the push (skip, assign from the queue, woken, compact, resume, clear) or the human's
+        controls (assign, queue, message, answer, clear, withdraw, reset, end, hold, takeback, permit, ...)."""
+
+
+def context(a: dict) -> dict:
+    """How full an agent's context is, as it last reported."""
+    u = a.get("usage") or {}
+    if not u.get("size") or u.get("used") is None:
+        return {}
+    return {"used": u["used"], "window": u["size"], "pct": round(100 * u["used"] / u["size"])}
+
+
+def send(app: App, name: str, text: str, job: dict | None = None) -> bool:
+    """A prompt to an idle agent, naming the job it carries; False when it cannot take one now (busy, starting, or
+    no supervisor)."""
+    try:
+        app.supervisor.call("prompt", name=name, text=text, **({"job": job} if job else {}))
+        return True
+    except RuntimeError:
+        return False
+
+
+def deliver(app: App, name: str, text: str) -> None:
+    """A message from the app: into the turn it runs, or, idle, as its next prompt; kept while it cannot be reached."""
+    a = app.supervisor.agents().get(name) or {}
+    if a.get("state") in ("busy", "asking"):
+        try:
+            app.supervisor.call("steer", name=name, text=app.message(text))
+            return
+        except RuntimeError:
+            pass
+    pool.message(app.store, name, text)
+    advance(app, name)
+
+
+def tail(path: str, cwd: str, lines: int = 30) -> str:
+    """The last lines of a run's output file, a path given relative to the agent's folder or with ~."""
+    if not path:
+        return ""
+    f = Path(cwd, Path(path).expanduser())
+    try:
+        with f.open("rb") as h:
+            h.seek(max(0, f.stat().st_size - 6000))
+            text = h.read().decode(errors="replace")
+    except OSError:
+        return f"(its output, {path}, cannot be read)"
+    return "\n".join(text.splitlines()[-lines:]).strip() or f"({path} is empty)"
+
+
+def woken(w: dict) -> str:
+    r = w["waiting"]
+    out = tail(r.get("output", ""), w.get("cwd", ""))
+    return (f"Your run ended: {r['what']} (process {r['pid']}, started {r['at'][11:16]})."
+            + (f" The end of {r['output']}:\n```\n{out}\n```" if r.get("output") else "")
+            + "\nCheck its result and carry on with your job.")
+
+
+def compact_due(app: App, w: dict) -> bool:
+    """Whether to compact the worker before its next job: asked for, or past the share set."""
+    if w.get("compactDue"):
+        return True
+    auto, last = app.compact_at(), w.get("compactedAt")
+    pct = context(app.supervisor.agents().get(w["name"]) or {}).get("pct", 0)
+    recent = last and pool.age(last) < RECOMPACT
+    return bool(auto) and pct >= auto and not recent
+
+
+def next_from_queue(app: App, me: str) -> None:
+    """A member back for more takes the first queued item the app takes now, its brief written now; one it keeps
+    waits its turn in the queue, one it drops leaves it."""
+    item, dropped = pool.pick(app.store, me, app.judge)
+    for x in dropped:
+        app.record("skip", me, "closed or taken before its turn", x)
+    if item:
+        extra = {k: v for k, v in item.items() if k not in ("kind", "name", "at")}
+        pool.assign(app.store, me, item["kind"], item["name"], app.brief(item, me), **extra)
+        app.record("assign", me, "from its queue", item)
+
+
+def advance(app: App, name: str) -> str:
+    """Send an idle agent what comes next, in this order: the answer to its question, the messages kept for it, the
+    end of a run it waits on, a compaction that is due, and its next job. A job of another run begins a fresh session,
+    or takes up an earlier one the app finds for it. A job not over when its turn ended stays: the human decides.
+    Returns what it sent, "" for nothing."""
+    with LOCK:
+        w, a = app.store.read().get(name), app.supervisor.agents().get(name)
+        if not w or not a or a.get("state") != "idle" or a.get("permission"):
+            return ""
+        q = w["question"]
+        if q and q["answer"] is None:
+            return ""
+        if q:
+            if q.get("parts"):
+                on = f' on "{q["text"]}"' if q["text"] else ""
+                said = f"Your questions{on}, answered in their order:\n{q['answer']}"
+            else:
+                said = f'The answer to your question "{q["text"]}": {q["answer"]}'
+            if send(app, name, said):
+                pool.mark(app.store, name, "question", None)
+                return "answer"
+            return ""
+        if w["inbox"]:
+            said = "\n\n".join(app.message(m["text"]) for m in w["inbox"])
+            if w["job"] and w["job"].get("await") and not w.get("held"):  # after a clear: the job goes with what you said
+                return send_job(app, name, w, w["job"], said)
+            if send(app, name, said):
+                pool.mark(app.store, name, "inbox", [])
+                return "messages"
+            return ""
+        if w.get("waiting"):  # a run in the background: nothing else until its process ends
+            if not pool.run_over(w):
+                return ""
+            if send(app, name, woken(w)):
+                pool.mark(app.store, name, "waiting", None)
+                app.record("woken", name, f"its run ended: {w['waiting']['what']}")
+                return "woken"
+            return ""
+        job = w["job"]
+        if not job and not w.get("queue") and not compact_due(app, w):
+            return ""
+        if job and job.get("taken"):
+            if not app.job_over(job, name):
+                return ""
+            pool.finish(app.store, name)
+            w = app.store.read()[name]
+        if w.get("held"):
+            return ""
+        if not w["job"] and compact_due(app, w):
+            if send(app, name, "/compact"):
+                pool.mark(app.store, name, "compactDue", False)
+                pool.mark(app.store, name, "compactedAt", pool.now())
+                ctx = context(a)
+                app.record("compact", name, "between jobs" + (f", at {ctx['pct']}% of its context" if ctx else ""))
+                return "compact"
+            return ""
+        if not w["job"]:
+            next_from_queue(app, name)
+            w = app.store.read()[name]
+        job = w["job"]
+        if not job or job.get("await"):  # one held through a clear waits for the human's next message
+            return ""
+        return send_job(app, name, w, job)
+
+
+def run(app: Callable[[], App], every: float = 2.0, stop: threading.Event | None = None,
+        on_error: Callable[[Exception], None] | None = None) -> None:
+    """The push, until stop is set: every few seconds each member is advanced, with an app made fresh for it (so what
+    the app reads is never stale). An error is reported and the push goes on; it runs in a thread of its own:
+
+        threading.Thread(target=push.run, args=(lambda: MyApp(store, supervisor),), daemon=True).start()
+    """
+    stop = stop or threading.Event()
+    while not stop.wait(every):
+        try:
+            for name in app().store.read():
+                advance(app(), name)
+        except Exception as e:  # noqa: BLE001 - one bad read must not stop the push
+            (on_error or (lambda e: print(f"advance: {e}", file=sys.stderr)))(e)
+
+
+def send_job(app: App, name: str, w: dict, job: dict, said: str = "") -> str:
+    """The job's brief to the agent, after a fresh session or an earlier one the app finds, where its run changes; with
+    said, the human's messages after it, in the same prompt. Returns "job", or "" when it could not be sent."""
+    run, brief = app.run_of(job), job["brief"]
+    if w.get("run") != run:
+        again = app.resumable(job, name)
+        try:
+            if again:
+                app.supervisor.call("resume", name=name, session=again["session"], run=run)
+                app.record("resume", name, f"the session {job['name']} was worked in, {again['at'][:16].replace('T', ' ')}")
+                brief = app.resumed(job) + brief
+        except RuntimeError:
+            again = None
+        try:
+            if not again and w.get("run"):
+                app.supervisor.call("reset", name=name, why="run", run=run)
+                app.record("clear", name, f"a fresh session for {run}")
+        except RuntimeError:
+            return ""
+    head = app.preamble(name)
+    before = app.snapshot(w) if "before" not in job else None
+    if not send(app, name, head + SEP + brief + (SEP + said if said else ""),
+                {"kind": job["kind"], "name": job["name"], "run": run, **({"mode": job["mode"]} if job.get("mode") else {})}):
+        return ""
+    with app.store.changing() as p:
+        if name in p and p[name]["job"]:
+            p[name]["job"]["taken"], p[name]["run"] = pool.now(), run
+            p[name].update(app.marks(name, head))
+            p[name]["job"].pop("await", None)
+            if before is not None:
+                p[name]["job"].setdefault("before", before)
+            if said:
+                p[name]["inbox"] = []
+    return "job"

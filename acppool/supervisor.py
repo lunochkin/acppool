@@ -1,0 +1,558 @@
+"""The agents' supervisor: it owns each agent's ACP adapter process, so the app can restart
+without ending a turn. Transport only: it starts sessions, sends prompts, steers, cancels and
+holds permission requests until answered; what an agent does next is the app's to decide.
+
+Commands come over a Unix socket, one JSON line each (`acppool.client`). What it knows
+goes to files: the agents' file and one event log per agent. On start it resumes every session
+the agents' file names. The app runs it with its `Config`: `main(config)`.
+"""
+
+import asyncio
+import datetime
+import json
+import os
+import signal
+import sys
+import dataclasses
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+PROTOCOL = 1
+OUTPUT, DIFF, DIFFS = 6000, 20000, 4  # characters of a tool's output, of each side of a diff, and diffs per call, kept in the log
+QUIET = {"available_commands_update", "session_info_update", "config_option_update", "current_mode_update",
+         "agent_message_chunk", "agent_thought_chunk", "user_message_chunk", "usage_update"}
+
+
+def text_prompt(text: str, images: bool = True) -> list[dict]:
+    return [{"type": "text", "text": text}]
+
+
+@dataclass
+class Kind:
+    """An agent kind: its adapter's command line, and what the adapter offers beyond ACP."""
+    command: Callable[[], list[str]]
+    steer: str | None = None  # the extension method that sends a message into a running turn
+    meta: Callable[["Agent", list[dict]], dict] | None = None  # a session's _meta, from the agent and its MCP servers
+    chrome: bool = False  # whether it runs Claude in Chrome
+
+
+@dataclass
+class Config:
+    """What an app gives the supervisor: where its state lives, the agent kinds, and the hooks it shapes sessions with."""
+    socket: Path
+    agents: Path  # each agent: its session, state, pending permission, last usage
+    logs: Path  # one event log per agent, <name>.jsonl
+    kinds: dict[str, Kind] = dataclasses.field(default_factory=dict)
+    servers: Callable[[str], list[dict]] = lambda name: []  # the MCP servers each session of the named agent gets
+    env: Callable[[str, dict], dict] = lambda name, env: env  # the adapter process's environment, from the supervisor's
+    prompt: Callable[[str, bool], list[dict]] = text_prompt  # a message as ACP content blocks; whether images are read
+    restarts: int = 3  # tries in a row before an agent that keeps crashing is left failed
+    backoff: float = 2  # seconds before a restart, times the failures so far
+
+    @classmethod
+    def under(cls, state: Path, **kw) -> "Config":
+        """The state files in one folder: agentd.sock, agents.json, and sessions/."""
+        return cls(socket=state / "agentd.sock", agents=state / "agents.json", logs=state / "sessions", **kw)
+
+
+def clip(text: str, n: int) -> str:
+    return text if len(text) <= n else text[:n] + f"\n… {len(text) - n} more characters"
+
+
+def clipped(value):
+    """A tool's input with each long string clipped: an edit's input holds whole files."""
+    if isinstance(value, str):
+        return clip(value, OUTPUT)
+    if isinstance(value, dict):
+        return {k: clipped(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [clipped(v) for v in value[:50]]
+    return value
+
+
+def output_text(out) -> str:
+    """A tool's output as text: an MCP result's text blocks joined, anything else as itself or as JSON."""
+    if isinstance(out, list) and out and all(isinstance(c, dict) and c.get("type") == "text" for c in out):
+        return "\n".join(c.get("text", "") for c in out)
+    return out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+
+
+def now() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+class Gone(Exception):
+    """The adapter process ended."""
+
+
+class Connection:
+    """JSON-RPC 2.0 over an adapter's stdio."""
+
+    def __init__(self, on_notify, on_request, on_exit):
+        self.on_notify, self.on_request, self.on_exit = on_notify, on_request, on_exit
+        self.pending: dict[int, asyncio.Future] = {}
+        self.next = 0
+
+    async def open(self, cmd: list[str], cwd: str, env: dict, stderr: Path) -> None:
+        stderr.parent.mkdir(parents=True, exist_ok=True)
+        with stderr.open("ab") as err:
+            self.proc = await asyncio.create_subprocess_exec(
+                *cmd, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=err, limit=64 * 1024 * 1024, start_new_session=True)
+        self.reader = asyncio.create_task(self.read())
+
+    async def read(self) -> None:
+        try:
+            while line := await self.proc.stdout.readline():
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if "method" not in msg:
+                    fut = self.pending.pop(msg.get("id"), None)
+                    if fut and not fut.done():
+                        fut.set_result(msg)
+                elif "id" in msg:
+                    asyncio.create_task(self.on_request(msg))
+                else:
+                    self.on_notify(msg)
+        finally:
+            for fut in self.pending.values():
+                if not fut.done():
+                    fut.set_exception(Gone())
+            self.pending.clear()
+            await self.proc.wait()
+            self.on_exit(self.proc.returncode)
+
+    async def send(self, msg: dict) -> None:
+        if self.proc.returncode is not None or self.proc.stdin.is_closing():
+            raise Gone()
+        self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode())
+        await self.proc.stdin.drain()
+
+    async def call(self, method: str, params: dict, timeout: float | None = 180) -> dict:
+        self.next += 1
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[self.next] = fut
+        await self.send({"id": self.next, "method": method, "params": params})
+        msg = await asyncio.wait_for(fut, timeout)
+        if "error" in msg:
+            raise RuntimeError(f"{method}: {msg['error'].get('message')}")
+        return msg.get("result") or {}
+
+    async def close(self) -> None:
+        if self.proc.returncode is None:
+            self.proc.terminate()
+            try:
+                await asyncio.wait_for(self.proc.wait(), 5)
+            except asyncio.TimeoutError:
+                self.proc.kill()
+
+
+class Agent:
+    def __init__(self, sup: "Supervisor", name: str, kind: str, cwd: str, env: dict | None = None,
+                 session: str | None = None, chrome: bool = False):
+        self.sup, self.name, self.kind, self.cwd, self.env = sup, name, kind, cwd, env or {}
+        self.chrome = chrome  # Claude in Chrome: the person's own browser, so only when asked for
+        self.session, self.state, self.since, self.error = session, "starting", now(), None
+        self.permission: dict | None = None
+        self.images = False  # whether its adapter reads images in a prompt, as it said on initialize
+        self.usage: dict = {}
+        self.spent: float | None = None  # the session's cost so far, as the adapter last reported it; unknown after a resume
+        self.conn: Connection | None = None
+        self.text = {"message": [], "thought": []}
+        self.calls: dict[str, dict] = {}
+        self.stopping, self.failures = False, 0
+        self.last = {"began": None, "stop": None}  # its latest turn: when it began and how it ended (None while it runs)
+
+    def public(self) -> dict:
+        return {"agent": self.kind, "cwd": self.cwd, "env": self.env, "session": self.session, "state": self.state,
+                "chrome": self.chrome, "since": self.since, "error": self.error, "usage": self.usage, "turn": self.last,
+                "permission": self.permission and {k: v for k, v in self.permission.items() if k != "rpc"}}
+
+    def set(self, state: str, error: str | None = None) -> None:
+        self.state, self.since, self.error = state, now(), error
+        self.sup.save()
+
+    @property
+    def config(self) -> Config:
+        return self.sup.config
+
+    def record(self, kind: str, **data) -> None:
+        self.config.logs.mkdir(parents=True, exist_ok=True)
+        with (self.config.logs / f"{self.name}.jsonl").open("a") as f:
+            f.write(json.dumps({"at": now(), "kind": kind, **data}) + "\n")
+
+    def flush(self) -> None:
+        for kind, buf in self.text.items():
+            if buf:
+                self.record(kind, text="".join(buf))
+                buf.clear()
+
+    async def open(self, resume: bool) -> None:
+        self.set("starting")
+        self.conn = Connection(self.notified, self.requested, self.exited)
+        env = self.config.env(self.name, {**os.environ, **self.env})
+        await self.conn.open(self.config.kinds[self.kind].command(), self.cwd, env, self.config.logs / f"{self.name}.stderr")
+        init = await self.conn.call("initialize", {"protocolVersion": PROTOCOL, "clientCapabilities": {
+            "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
+        self.images = bool(((init or {}).get("agentCapabilities") or {}).get("promptCapabilities", {}).get("image"))
+        if resume and self.session:
+            try:
+                await self.conn.call("session/resume", {"sessionId": self.session, **self.setup()})
+                self.record("resumed", session=self.session)
+                self.spent = None
+            except RuntimeError as e:
+                # a session cleared and never prompted has no transcript to resume: it held nothing
+                if "Resource not found" not in str(e):
+                    raise
+                old = self.session
+                self.session = (await self.conn.call("session/new", self.setup()))["sessionId"]
+                self.began("lost", previous=old, lost=str(e))
+                self.usage, self.spent = {}, 0.0
+        else:
+            self.session = (await self.conn.call("session/new", self.setup()))["sessionId"]
+            self.began("start")
+            self.usage, self.spent = {}, 0.0
+        self.failures = 0
+        self.set("idle")
+
+    def began(self, why: str, **data) -> None:
+        """A session's first line in the log: it cuts the log into sessions, each with why it began (start, clear,
+        run, lost, resume) and the folder and agent it can be resumed in."""
+        self.record("session", session=self.session, why=why, cwd=self.cwd, agent=self.kind, **{k: v for k, v in data.items() if v})
+
+    def setup(self) -> dict:
+        """A session's folder, the app's MCP servers for this agent, and its kind's _meta."""
+        servers = self.config.servers(self.name)
+        out = {"cwd": self.cwd, "mcpServers": servers}
+        if meta := self.config.kinds[self.kind].meta:
+            out["_meta"] = meta(self, servers)
+        return out
+
+    def notified(self, msg: dict) -> None:
+        if msg.get("method") != "session/update":
+            return
+        u = msg["params"]["update"]
+        kind = u.get("sessionUpdate")
+        if kind in ("agent_message_chunk", "agent_thought_chunk"):
+            if u.get("content", {}).get("type") == "text":
+                self.text["message" if kind == "agent_message_chunk" else "thought"].append(u["content"]["text"])
+            return
+        if kind == "usage_update":
+            self.usage = {k: u[k] for k in ("used", "size", "cost") if k in u}
+            return
+        if kind in QUIET:
+            return
+        self.flush()
+        if kind in ("tool_call", "tool_call_update"):
+            self.tool(u)
+        elif kind == "plan":
+            self.record("plan", entries=u.get("entries"))
+        else:
+            self.record("update", update=kind)
+
+    def tool(self, u: dict) -> None:
+        """A tool call is logged once its input says what it does (the first event names only its kind), and again
+        when it ends, with its output and the diffs of what it edited."""
+        cid = u.get("toolCallId")
+        call = self.calls.setdefault(cid, {"name": u.get("name") or ((u.get("_meta") or {}).get("claudeCode") or {}).get("toolName"),
+                                           "tool": u.get("kind"), "title": None, "input": None, "output": None, "diffs": [],
+                                           "logged": False})
+        for key, field in (("title", "title"), ("kind", "tool"), ("rawInput", "input")):
+            if u.get(key):
+                call[field] = u[key]
+        if u.get("rawOutput") is not None:
+            call["output"] = output_text(u["rawOutput"])
+        for c in u.get("content") or []:
+            # one per file, the first: an edit is sent as the snippet it changed, then again as the whole file
+            if c.get("type") == "diff" and len(call["diffs"]) < DIFFS and c.get("path") not in {x["path"] for x in call["diffs"]}:
+                call["diffs"].append({"path": c.get("path"), "old": clip(c.get("oldText") or "", DIFF), "new": clip(c.get("newText") or "", DIFF)})
+        ends = u.get("status") in ("completed", "failed")
+        if not call["logged"] and (u.get("rawInput") or ends):
+            call["logged"] = True
+            self.record("tool", id=cid, name=call["name"], tool=call["tool"], title=call["title"], input=clipped(call["input"]))
+        if ends:
+            self.record("tool_done", id=cid, status=u["status"], title=call["title"], output=clip(call["output"] or "", OUTPUT),
+                        diffs=call["diffs"])
+            self.calls.pop(cid, None)
+
+    async def requested(self, msg: dict) -> None:
+        if msg["method"] != "session/request_permission":
+            await self.conn.send({"id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
+            return
+        self.flush()
+        p = msg["params"]
+        opts = [{"id": o["optionId"], "name": o.get("name"), "kind": o.get("kind")} for o in p.get("options", [])]
+        self.permission = {"rpc": msg["id"], "tool": (p.get("toolCall") or {}).get("title"), "options": opts}
+        self.record("permission", tool=self.permission["tool"], options=opts)
+        self.set("asking")
+
+    def exited(self, code: int | None) -> None:
+        self.flush()
+        if self.stopping:
+            return
+        self.permission = None
+        self.failures += 1
+        self.record("crashed", code=code)
+        if self.failures > self.config.restarts:
+            self.set("failed", f"the adapter exited ({code}) {self.config.restarts} times in a row")
+            return
+        self.set("crashed", f"the adapter exited ({code})")
+        asyncio.create_task(self.restart())
+
+    async def restart(self) -> None:
+        await asyncio.sleep(self.config.backoff * self.failures)
+        try:
+            await self.open(resume=True)
+        except Exception as e:
+            self.set("failed", str(e))
+
+    async def prompt(self, text: str, job: dict | None = None) -> dict:
+        """A turn; a job's prompt names the job, so a session's log says which work it did."""
+        if self.state != "idle":
+            raise RuntimeError(f"{self.name} is {self.state}: steer it, or wait for its turn to end")
+        self.record("prompt", text=text, **({"job": job} if job else {}))
+        self.last = {"began": now(), "stop": None}
+        self.set("busy")
+        asyncio.create_task(self.turn(text))
+        return {}
+
+    async def turn(self, text: str) -> None:
+        try:
+            r = await self.conn.call("session/prompt", {"sessionId": self.session, "prompt": self.config.prompt(text, self.images)},
+                                     timeout=None)
+        except Gone:
+            return  # exited() records it and restarts
+        except Exception as e:
+            self.flush()
+            self.record("turn", stop="error", error=str(e))
+            self.last["stop"] = "error"
+            self.set("idle", str(e))
+            return
+        self.flush()
+        models = ((r.get("_meta") or {}).get("quota") or {}).get("model_usage")
+        self.record("turn", stop=r.get("stopReason"), usage=r.get("usage"), models=models, cost=self.turn_cost())
+        self.last["stop"] = r.get("stopReason") or "end_turn"
+        self.permission = None
+        self.set("idle")
+
+    def turn_cost(self) -> float | None:
+        """What the turn added to the session's cost. A resumed session's first report holds its history, so it only sets the base."""
+        total = (self.usage.get("cost") or {}).get("amount")
+        if not isinstance(total, (int, float)):
+            return None
+        spent, self.spent = self.spent, total
+        return round(total - spent, 6) if spent is not None and total >= spent else None
+
+    async def steer(self, text: str) -> dict:
+        if self.state not in ("busy", "asking"):
+            raise RuntimeError(f"{self.name} is {self.state}: send it a prompt instead")
+        if not (method := self.config.kinds[self.kind].steer):
+            raise RuntimeError(f"{self.name} runs {self.kind}, which takes no message during a turn")
+        r = await self.conn.call(method, {"sessionId": self.session, "prompt": self.config.prompt(text, self.images)}, timeout=60)
+        self.record("steer", text=text, outcome=r.get("outcome"))
+        return {"outcome": r.get("outcome")}
+
+    async def cancel(self) -> dict:
+        if self.state not in ("busy", "asking"):
+            raise RuntimeError(f"{self.name} is {self.state}: nothing to cancel")
+        if self.permission:
+            await self.conn.send({"id": self.permission["rpc"], "result": {"outcome": {"outcome": "cancelled"}}})
+            self.permission = None
+        await self.conn.send({"method": "session/cancel", "params": {"sessionId": self.session}})
+        self.record("cancel")
+        return {}
+
+    async def answer(self, option: str) -> dict:
+        if not self.permission:
+            raise RuntimeError(f"{self.name} asks no permission")
+        if option not in {o["id"] for o in self.permission["options"]}:
+            raise RuntimeError(f"no option {option}")
+        await self.conn.send({"id": self.permission["rpc"], "result": {"outcome": {"outcome": "selected", "optionId": option}}})
+        self.record("answer", option=option)
+        self.permission = None
+        self.set("busy")
+        return {}
+
+    async def reset(self, why: str = "clear", run: str = "") -> dict:
+        """A fresh session in the same adapter: the context starts empty. Why: a clear asked for, or a job of another run."""
+        if self.state != "idle":
+            raise RuntimeError(f"{self.name} is {self.state}: cancel its turn first")
+        old = self.session
+        await self.close(old)
+        self.session = (await self.conn.call("session/new", self.setup()))["sessionId"]
+        self.began(why, previous=old, run=run)
+        self.usage, self.spent = {}, 0.0
+        self.set("idle")
+        return {"session": self.session}
+
+    async def resume(self, session: str, run: str = "") -> dict:
+        """An earlier session, this agent's or another's, taken up again in place of its own; resumed before the
+        current one is closed, so one that cannot be leaves it as it was."""
+        if self.state != "idle":
+            raise RuntimeError(f"{self.name} is {self.state}: cancel its turn first")
+        if session == self.session:
+            return {"session": session}
+        await self.conn.call("session/resume", {"sessionId": session, **self.setup()})
+        old, self.session = self.session, session
+        await self.close(old)
+        self.began("resume", previous=old, run=run)
+        self.usage, self.spent = {}, None
+        self.set("idle")
+        return {"session": session}
+
+    async def close(self, session: str | None) -> None:
+        try:
+            await self.conn.call("session/close", {"sessionId": session}, timeout=30)
+        except Exception:
+            pass  # closing only frees the adapter's resources
+
+    async def use_chrome(self, on: bool) -> dict:
+        """Claude in Chrome on or off: its adapter starts again and resumes the session, the flag set at the start."""
+        if not self.config.kinds[self.kind].chrome:
+            raise RuntimeError(f"{self.name} runs {self.kind}: Claude in Chrome is Claude's only")
+        if self.state != "idle":
+            raise RuntimeError(f"{self.name} is {self.state}: wait for its turn to end")
+        if on == self.chrome:
+            return {}
+        self.chrome = on
+        self.stopping = True
+        await self.conn.close()
+        await asyncio.gather(self.conn.reader, return_exceptions=True)  # its exit seen while stopping, not as a crash
+        self.stopping = False
+        self.record("chrome", on=on)
+        await self.sup.opened(self, resume=True)
+        if self.state == "failed":  # back as it was, so a flag it cannot start with leaves it working
+            error, self.chrome, self.stopping = self.error, not on, False
+            self.record("chrome", on=not on, undone=error)
+            await self.sup.opened(self, resume=True)
+            raise RuntimeError(f"it could not start with Claude in Chrome {'on' if on else 'off'}: {error}")
+        return {}
+
+    async def stop(self) -> None:
+        self.stopping = True
+        if self.conn:
+            await self.conn.close()
+
+
+class Supervisor:
+    def __init__(self, config: Config):
+        self.config = config
+        self.agents: dict[str, Agent] = {}
+
+    def save(self) -> None:
+        tmp = self.config.agents.with_suffix(".tmp")
+        tmp.write_text(json.dumps({n: a.public() for n, a in self.agents.items()}, indent=1))
+        tmp.replace(self.config.agents)
+
+    async def resume_all(self) -> None:
+        try:
+            known = json.loads(self.config.agents.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            known = {}
+        for name, a in known.items():
+            agent = self.agents[name] = Agent(self, name, a["agent"], a["cwd"], a.get("env"), a.get("session"), bool(a.get("chrome")))
+            agent.last = a.get("turn") or agent.last
+            if a.get("state") in ("busy", "asking"):
+                agent.record("interrupted", state=a["state"])
+                agent.last = {**agent.last, "stop": "interrupted"}
+            asyncio.create_task(self.opened(agent, resume=True))
+        self.save()
+
+    async def opened(self, agent: Agent, resume: bool) -> None:
+        try:
+            await agent.open(resume)
+        except Exception as e:
+            agent.record("failed", error=str(e))
+            agent.set("failed", str(e))
+            await agent.stop()
+
+    async def handle(self, req: dict) -> dict:
+        op, name = req.get("op"), req.get("name")
+        if op == "status":
+            return {"agents": {n: a.public() for n, a in self.agents.items()}}
+        if op == "start":
+            if not name or name in self.agents:
+                raise RuntimeError(f"{name} already runs" if name else "a name is needed")
+            kind = req.get("agent", "claude")
+            if kind not in self.config.kinds:
+                raise RuntimeError(f"unknown agent {kind}")
+            if not Path(req.get("cwd") or "").is_dir():
+                raise RuntimeError(f"no folder {req.get('cwd')}")
+            agent = self.agents[name] = Agent(self, name, kind, req["cwd"], req.get("env"))
+            await self.opened(agent, resume=False)
+            if agent.state == "failed":
+                del self.agents[name]
+                self.save()
+                raise RuntimeError(agent.error)
+            return {"session": agent.session}
+        agent = self.agents.get(name)
+        if not agent:
+            raise RuntimeError(f"no agent {name}")
+        if op == "stop":
+            await agent.stop()
+            agent.record("stopped")
+            del self.agents[name]
+            self.save()
+            return {}
+        if agent.state in ("starting", "crashed", "failed"):
+            raise RuntimeError(f"{name} is {agent.state}" + (f": {agent.error}" if agent.error else ""))
+        if op == "prompt":
+            return await agent.prompt(req["text"], req.get("job"))
+        if op == "steer":
+            return await agent.steer(req["text"])
+        if op == "cancel":
+            return await agent.cancel()
+        if op == "answer":
+            return await agent.answer(req["option"])
+        if op == "reset":
+            return await agent.reset(req.get("why") or "clear", req.get("run") or "")
+        if op == "resume":
+            if any(a.session == req["session"] for n, a in self.agents.items() if n != name):
+                raise RuntimeError(f"{req['session']} is another agent's session now")
+            return await agent.resume(req["session"], req.get("run") or "")
+        if op == "chrome":
+            return await agent.use_chrome(bool(req.get("on")))
+        raise RuntimeError(f"unknown op {op}")
+
+    async def client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while line := await reader.readline():
+                try:
+                    reply = {"ok": True, **await self.handle(json.loads(line))}
+                except Exception as e:
+                    reply = {"ok": False, "error": str(e) or type(e).__name__}
+                writer.write((json.dumps(reply) + "\n").encode())
+                await writer.drain()
+        finally:
+            writer.close()
+
+    async def serve(self, path: Path | None = None, stop: asyncio.Event | None = None) -> None:
+        path = path or self.config.socket
+        if len(str(path)) > 100:
+            raise SystemExit(f"the socket path is too long for a Unix socket: {path}")
+        try:
+            _, w = await asyncio.open_unix_connection(str(path))
+            w.close()
+            raise SystemExit("another supervisor already runs")
+        except (FileNotFoundError, ConnectionRefusedError):
+            path.unlink(missing_ok=True)
+        server = await asyncio.start_unix_server(self.client, str(path))
+        await self.resume_all()
+        if stop is None:
+            stop = asyncio.Event()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+        async with server:
+            await stop.wait()
+        for agent in self.agents.values():
+            await agent.stop()  # agents.json keeps them: the next start resumes each
+        path.unlink(missing_ok=True)
+
+
+def main(config: Config) -> None:
+    config.agents.parent.mkdir(parents=True, exist_ok=True)
+    print(f"{now()} agents' supervisor starts, pid {os.getpid()}", file=sys.stderr, flush=True)
+    asyncio.run(Supervisor(config).serve())

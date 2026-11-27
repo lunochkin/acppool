@@ -1,0 +1,33 @@
+"""An ACP agent in miniature, for the tests: "slow" waits for a steer or a cancel, "ask" asks a permission, "die"
+exits; anything else is echoed, with a tool call and the usage the adapter reports."""
+import json, os, sys
+def out(m): sys.stdout.write(json.dumps({"jsonrpc": "2.0", **m}) + "\n"); sys.stdout.flush()
+def chunk(sid, text): out({"method": "session/update", "params": {"sessionId": sid, "update": {
+    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
+def end(rid, stop="end_turn"): out({"id": rid, "result": {"stopReason": stop, "usage": {"totalTokens": 7}}})
+n, slow, asking, spent = 0, None, None, 0.0
+for line in sys.stdin:
+    m = json.loads(line); method, p = m.get("method"), m.get("params") or {}
+    if method == "initialize": out({"id": m["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new": n += 1; out({"id": m["id"], "result": {"sessionId": f"s{os.getpid()}-{n}"}})
+    elif method in ("session/resume", "session/close"): out({"id": m["id"], "result": {}})
+    elif method == "session/prompt":
+        sid, text = p["sessionId"], p["prompt"][0]["text"]
+        if text == "die": sys.exit(3)
+        if text == "slow": slow = (m["id"], sid)
+        elif text == "ask":
+            asking = (m["id"], sid)
+            out({"id": 1000, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"title": "Run x"},
+                 "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Deny", "kind": "reject_once"}]}})
+        else:
+            out({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read a", "kind": "read", "status": "pending"}}})
+            out({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}}})
+            spent += 0.25  # the session's cost so far, as Claude's adapter reports it
+            out({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 5, "size": 100,
+                 "cost": {"amount": spent, "currency": "USD"}}}})
+            chunk(sid, "echo:"); chunk(sid, text); end(m["id"])
+    elif method == "_session/steering":
+        out({"id": m["id"], "result": {"outcome": "injected"}})
+        if slow: chunk(slow[1], "steered:" + p["prompt"][0]["text"]); end(slow[0]); slow = None
+    elif method == "session/cancel" and slow: end(slow[0], "cancelled"); slow = None
+    elif m.get("id") == 1000 and asking: chunk(asking[1], "allowed:" + m["result"]["outcome"].get("optionId", "-")); end(asking[0]); asking = None
