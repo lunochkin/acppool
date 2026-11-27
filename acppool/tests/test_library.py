@@ -95,7 +95,7 @@ class Library(unittest.TestCase):
         pool.queue(store, w, "job", "a", note="first")
         pool.queue(store, w, "job", "b")
         self.assertEqual(push.advance(app, w), "job")
-        self.assertEqual(sup.sent[-1], ("prompt", {"name": "w", "text": push.SEP + "a", "job": {"kind": "job", "name": "a", "run": "a"}}))
+        self.assertEqual(sup.sent[-1], ("prompt", {"name": "w", "text": "a", "job": {"kind": "job", "name": "a", "run": "a"}}))
         self.assertEqual(store.read()[w]["job"]["note"], "first")  # the app's own fields, carried as given
         self.assertEqual(push.advance(app, w), "job")  # one turn, its own run: the next job in a fresh session
         self.assertEqual([op for op, _ in sup.sent], ["prompt", "reset", "prompt"])
@@ -118,6 +118,32 @@ class Library(unittest.TestCase):
         stop.set()
         t.join(1)
         self.assertEqual((store.read()[w]["run"], errors, t.is_alive()), ("c", [], False))
+
+    def test_a_turn_cut_off_is_carried_on_only_where_the_app_says_how(self):
+        from acppool import pool, push
+
+        class Supervisor:
+            def __init__(self):
+                self.sent = []
+
+            def call(self, op, **args):
+                self.sent.append((op, args))
+                return {}
+
+            def agents(self):
+                return {"w": {"state": "idle", "turn": {"began": "t", "stop": "interrupted"}}}
+
+        sup, store = Supervisor(), pool.MemoryStore()
+        app = push.App(store, sup)
+        w = pool.join(store, set(), "/x", names=["w"])
+        pool.assign(store, w, "job", "a", "do a")
+        with store.changing() as p:
+            p[w]["job"]["taken"], p[w]["run"] = pool.now(), "a"
+        self.assertEqual(push.advance(app, w), "")  # by default it waits for the human
+        self.assertEqual(pool.status(store.read()[w], sup.agents()[w]), "stopped")
+        app.interrupted = lambda job: f"Carry on with {job['name']}."
+        self.assertEqual(push.advance(app, w), "resume")
+        self.assertEqual(sup.sent[-1], ("prompt", {"name": "w", "text": "Carry on with a.", "job": {"kind": "job", "name": "a", "run": "a"}}))
 
     def test_what_waits_on_the_human_has_a_key_each_new_ask_changes(self):
         from acppool.needs import fresh, needs

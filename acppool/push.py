@@ -80,6 +80,11 @@ class App:
         """What a job's brief begins with when the worker's context was cleared while it held the job."""
         return "Your context was cleared while you held this job. Check where it stands, then carry on.\n\n"
 
+    def interrupted(self, job: dict) -> str:
+        """What a worker is sent when the turn it ran on its job was cut off (a crash, a restart, a session that could not
+        be resumed); "" leaves it stopped, for the human to carry it on."""
+        return ""
+
     def undo(self, worker: str, w: dict) -> tuple[str, str]:
         """A reset's undoing of the attempt at the worker's job (its files, its item's state); what was undone, as the
         record says it and as the reply does, each "; "- or ", "-led. Nothing by default."""
@@ -176,7 +181,7 @@ def next_from_queue(app: App, me: str) -> None:
 
 def advance(app: App, name: str) -> str:
     """Send an idle agent what comes next, in this order: the answer to its question, the messages kept for it, the
-    end of a run it waits on, a compaction that is due, and its next job. A job of another run begins a fresh session,
+    end of a run it waits on, a turn cut off carried on (`App.interrupted`), a compaction that is due, and its next job. A job of another run begins a fresh session,
     or takes up an earlier one the app finds for it. A job not over when its turn ended stays: the human decides.
     Returns what it sent, "" for nothing."""
     with LOCK:
@@ -213,6 +218,12 @@ def advance(app: App, name: str) -> str:
                 return "woken"
             return ""
         job = w["job"]
+        if job and job.get("taken") and (a.get("turn") or {}).get("stop") == "interrupted":  # never a job's end
+            if (text := app.interrupted(job)) and send(app, name, text, {"kind": job["kind"], "name": job["name"],
+                                                                          "run": w.get("run") or app.run_of(job)}):
+                app.record("resume", name, "its turn was cut off; carried on", job)
+                return "resume"
+            return ""
         if not job and not w.get("queue") and not compact_due(app, w):
             return ""
         if job and job.get("taken"):
@@ -276,7 +287,7 @@ def send_job(app: App, name: str, w: dict, job: dict, said: str = "") -> str:
             return ""
     head = app.preamble(name)
     before = app.snapshot(w) if "before" not in job else None
-    if not send(app, name, head + SEP + brief + (SEP + said if said else ""),
+    if not send(app, name, (head + SEP if head else "") + brief + (SEP + said if said else ""),
                 {"kind": job["kind"], "name": job["name"], "run": run, **({"mode": job["mode"]} if job.get("mode") else {})}):
         return ""
     with app.store.changing() as p:

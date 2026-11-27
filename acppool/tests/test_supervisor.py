@@ -1,6 +1,9 @@
 """The supervisor over a fake ACP agent: turns, steering, cancel, permissions, crashes, restarts."""
 
-from acppool import supervisor
+import json
+import os
+
+from acppool import claude, supervisor
 from acppool.tests.base import SupervisorCase
 
 
@@ -105,3 +108,49 @@ class Supervising(SupervisorCase):
         self.assertNotIn("extraArgs", a.setup()["_meta"]["claudeCode"]["options"])
         a.chrome = True
         self.assertEqual(a.setup()["_meta"]["claudeCode"]["options"]["extraArgs"], {"chrome": ""})
+
+    def test_rate_limits_are_kept_by_window_where_the_kind_reports_them(self):
+        self.state("idle")
+        self.call("prompt", name="w", text="a")
+        self.until(lambda: "turn" in [e["kind"] for e in self.log()])
+        self.assertFalse(self.config.rates.exists())  # the fake kind reads none
+        self.fake.rate = claude.rate
+        self.call("prompt", name="w", text="b")
+        self.until(self.config.rates.exists)
+        self.assertEqual(json.loads(self.config.rates.read_text())["five_hour"]["status"], "allowed")
+
+    def test_a_crash_mid_turn_leaves_the_turn_interrupted(self):
+        self.state("idle")
+        self.call("prompt", name="w", text="slow")
+        self.state("busy")
+        os.kill(int(self.live()["w"]["session"][1:].split("-")[0]), 9)
+        self.until(lambda: "resumed" in [e["kind"] for e in self.log()])
+        self.state("idle")
+        self.assertEqual(self.live()["w"]["turn"]["stop"], "interrupted")
+
+    def test_a_session_that_cannot_be_resumed_starts_afresh_and_its_turn_counts_as_interrupted(self):
+        self.state("idle")
+        self.halt()
+        known = json.loads(self.config.agents.read_text())
+        known["w"]["session"] = "lost"
+        self.config.agents.write_text(json.dumps(known))
+        self.serve()
+        self.state("idle")
+        self.assertNotEqual(self.live()["w"]["session"], "lost")
+        self.assertEqual(self.live()["w"]["turn"]["stop"], "interrupted")
+        self.assertEqual(self.log()[-1]["why"], "lost")
+
+    def test_extra_folders_go_with_every_session_and_outlive_a_restart(self):
+        self.call("start", name="d", agent="fake", cwd=self.dir.name, dirs=["/tmp"])
+        self.until(lambda: self.live().get("d", {}).get("state") == "idle")
+        self.assertEqual(self.live()["d"]["dirs"], ["/tmp"])
+        a = supervisor.Agent(supervisor.Supervisor(self.config), "x", "fake", self.dir.name, dirs=["/tmp"])
+        self.assertEqual(a.setup()["additionalDirectories"], ["/tmp"])
+        self.assertNotIn("additionalDirectories", supervisor.Agent(supervisor.Supervisor(self.config), "y", "fake", self.dir.name).setup())
+        self.halt()
+        self.serve()
+        self.until(lambda: self.live().get("d", {}).get("state") == "idle")
+        self.assertEqual(self.live()["d"]["dirs"], ["/tmp"])
+
+    def test_the_socket_is_the_users_alone(self):
+        self.assertEqual(self.sock.stat().st_mode & 0o777, 0o600)

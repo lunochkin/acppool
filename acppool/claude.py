@@ -1,5 +1,5 @@
 """Claude, through Anthropic's ACP adapter (`@agentclientprotocol/claude-agent-acp`): a message into a running turn,
-the app's MCP tools allowed without asking, and Claude in Chrome when an agent has it on."""
+the app's MCP tools allowed without asking, Claude in Chrome when an agent has it on, and the plan's rate limits."""
 
 from typing import Callable
 
@@ -13,6 +13,12 @@ def meta(agent: Agent, servers: list[dict]) -> dict:
     return {"claudeCode": {"options": options}}
 
 
+def rate(update: dict) -> tuple[str, dict] | None:
+    """The plan's rate limit, as the adapter reports it with a usage update: its window (five-hour, seven-day, ...)."""
+    info = (update.get("_meta") or {}).get("_claude/rateLimit")
+    return (info["rateLimitType"], info) if info and info.get("rateLimitType") else None
+
+
 def claude(command: Callable[[], list[str]]) -> Kind:
     """The kind, run by the adapter's command line: the app knows where it installed it."""
-    return Kind(command=command, steer=STEER, meta=meta, chrome=True)
+    return Kind(command=command, steer=STEER, meta=meta, chrome=True, rate=rate)

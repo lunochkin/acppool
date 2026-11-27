@@ -10,6 +10,7 @@ for line in sys.stdin:
     m = json.loads(line); method, p = m.get("method"), m.get("params") or {}
     if method == "initialize": out({"id": m["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif method == "session/new": n += 1; out({"id": m["id"], "result": {"sessionId": f"s{os.getpid()}-{n}"}})
+    elif method == "session/resume" and p.get("sessionId") == "lost": out({"id": m["id"], "error": {"code": -32603, "message": "no transcript"}})
     elif method in ("session/resume", "session/close"): out({"id": m["id"], "result": {}})
     elif method == "session/prompt":
         sid, text = p["sessionId"], p["prompt"][0]["text"]
@@ -24,7 +25,8 @@ for line in sys.stdin:
             out({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}}})
             spent += 0.25  # the session's cost so far, as Claude's adapter reports it
             out({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 5, "size": 100,
-                 "cost": {"amount": spent, "currency": "USD"}}}})
+                 "cost": {"amount": spent, "currency": "USD"},
+                 "_meta": {"_claude/rateLimit": {"rateLimitType": "five_hour", "status": "allowed"}}}}})
             chunk(sid, "echo:"); chunk(sid, text); end(m["id"])
     elif method == "_session/steering":
         out({"id": m["id"], "result": {"outcome": "injected"}})

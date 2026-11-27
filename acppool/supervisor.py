@@ -28,6 +28,16 @@ def text_prompt(text: str, images: bool = True) -> list[dict]:
     return [{"type": "text", "text": text}]
 
 
+TASKS: set[asyncio.Task] = set()  # the loop keeps only weak references to tasks: these keep them alive
+
+
+def spawn(coro) -> asyncio.Task:
+    t = asyncio.create_task(coro)
+    TASKS.add(t)
+    t.add_done_callback(TASKS.discard)
+    return t
+
+
 @dataclass
 class Kind:
     """An agent kind: its adapter's command line, and what the adapter offers beyond ACP."""
@@ -35,6 +45,7 @@ class Kind:
     steer: str | None = None  # the extension method that sends a message into a running turn
     meta: Callable[["Agent", list[dict]], dict] | None = None  # a session's _meta, from the agent and its MCP servers
     chrome: bool = False  # whether it runs Claude in Chrome
+    rate: Callable[[dict], tuple[str, dict] | None] | None = None  # a usage update's rate-limit report: its window and what it says
 
 
 @dataclass
@@ -43,6 +54,7 @@ class Config:
     socket: Path
     agents: Path  # each agent: its session, state, pending permission, last usage
     logs: Path  # one event log per agent, <name>.jsonl
+    rates: Path | None = None  # the rate limits the agents last reported, by window; none kept without it
     kinds: dict[str, Kind] = dataclasses.field(default_factory=dict)
     servers: Callable[[str], list[dict]] = lambda name: []  # the MCP servers each session of the named agent gets
     env: Callable[[str, dict], dict] = lambda name, env: env  # the adapter process's environment, from the supervisor's
@@ -53,7 +65,8 @@ class Config:
     @classmethod
     def under(cls, state: Path, **kw) -> "Config":
         """The state files in one folder: agentd.sock, agents.json, and sessions/."""
-        return cls(socket=state / "agentd.sock", agents=state / "agents.json", logs=state / "sessions", **kw)
+        return cls(socket=state / "agentd.sock", agents=state / "agents.json", logs=state / "sessions",
+                   rates=state / "ratelimits.json", **kw)
 
 
 def clip(text: str, n: int) -> str:
@@ -93,6 +106,7 @@ class Connection:
         self.on_notify, self.on_request, self.on_exit = on_notify, on_request, on_exit
         self.pending: dict[int, asyncio.Future] = {}
         self.next = 0
+        self.proc = None
 
     async def open(self, cmd: list[str], cwd: str, env: dict, stderr: Path) -> None:
         stderr.parent.mkdir(parents=True, exist_ok=True)
@@ -100,7 +114,7 @@ class Connection:
             self.proc = await asyncio.create_subprocess_exec(
                 *cmd, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=err, limit=64 * 1024 * 1024, start_new_session=True)
-        self.reader = asyncio.create_task(self.read())
+        self.reader = spawn(self.read())
 
     async def read(self) -> None:
         try:
@@ -114,7 +128,7 @@ class Connection:
                     if fut and not fut.done():
                         fut.set_result(msg)
                 elif "id" in msg:
-                    asyncio.create_task(self.on_request(msg))
+                    spawn(self.on_request(msg))
                 else:
                     self.on_notify(msg)
         finally:
@@ -126,7 +140,7 @@ class Connection:
             self.on_exit(self.proc.returncode)
 
     async def send(self, msg: dict) -> None:
-        if self.proc.returncode is not None or self.proc.stdin.is_closing():
+        if self.proc is None or self.proc.returncode is not None or self.proc.stdin.is_closing():
             raise Gone()
         self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode())
         await self.proc.stdin.drain()
@@ -142,7 +156,7 @@ class Connection:
         return msg.get("result") or {}
 
     async def close(self) -> None:
-        if self.proc.returncode is None:
+        if self.proc is not None and self.proc.returncode is None:
             self.proc.terminate()
             try:
                 await asyncio.wait_for(self.proc.wait(), 5)
@@ -152,8 +166,9 @@ class Connection:
 
 class Agent:
     def __init__(self, sup: "Supervisor", name: str, kind: str, cwd: str, env: dict | None = None,
-                 session: str | None = None, chrome: bool = False):
+                 session: str | None = None, chrome: bool = False, dirs: list[str] | None = None):
         self.sup, self.name, self.kind, self.cwd, self.env = sup, name, kind, cwd, env or {}
+        self.dirs = dirs or []  # folders beyond its own it may work in
         self.chrome = chrome  # Claude in Chrome: the person's own browser, so only when asked for
         self.session, self.state, self.since, self.error = session, "starting", now(), None
         self.permission: dict | None = None
@@ -167,7 +182,7 @@ class Agent:
         self.last = {"began": None, "stop": None}  # its latest turn: when it began and how it ended (None while it runs)
 
     def public(self) -> dict:
-        return {"agent": self.kind, "cwd": self.cwd, "env": self.env, "session": self.session, "state": self.state,
+        return {"agent": self.kind, "cwd": self.cwd, "env": self.env, "dirs": self.dirs, "session": self.session, "state": self.state,
                 "chrome": self.chrome, "since": self.since, "error": self.error, "usage": self.usage, "turn": self.last,
                 "permission": self.permission and {k: v for k, v in self.permission.items() if k != "rpc"}}
 
@@ -203,14 +218,15 @@ class Agent:
                 await self.conn.call("session/resume", {"sessionId": self.session, **self.setup()})
                 self.record("resumed", session=self.session)
                 self.spent = None
-            except RuntimeError as e:
-                # a session cleared and never prompted has no transcript to resume: it held nothing
-                if "Resource not found" not in str(e):
-                    raise
+            except (RuntimeError, asyncio.TimeoutError) as e:
+                # a session cleared and never prompted has no transcript to resume: it held nothing. Any other is lost
+                # with what it held, so the turn it ran counts as interrupted: the app sends its job again
                 old = self.session
                 self.session = (await self.conn.call("session/new", self.setup()))["sessionId"]
-                self.began("lost", previous=old, lost=str(e))
+                self.began("lost", previous=old, lost=str(e) or type(e).__name__)
                 self.usage, self.spent = {}, 0.0
+                if "Resource not found" not in str(e):
+                    self.last = {**self.last, "stop": "interrupted"}
         else:
             self.session = (await self.conn.call("session/new", self.setup()))["sessionId"]
             self.began("start")
@@ -227,6 +243,8 @@ class Agent:
         """A session's folder, the app's MCP servers for this agent, and its kind's _meta."""
         servers = self.config.servers(self.name)
         out = {"cwd": self.cwd, "mcpServers": servers}
+        if self.dirs:
+            out["additionalDirectories"] = self.dirs
         if meta := self.config.kinds[self.kind].meta:
             out["_meta"] = meta(self, servers)
         return out
@@ -242,6 +260,8 @@ class Agent:
             return
         if kind == "usage_update":
             self.usage = {k: u[k] for k in ("used", "size", "cost") if k in u}
+            if (rate := self.config.kinds[self.kind].rate) and (got := rate(u)):
+                self.sup.rate(*got)
             return
         if kind in QUIET:
             return
@@ -293,6 +313,8 @@ class Agent:
         self.flush()
         if self.stopping:
             return
+        if self.state in ("busy", "asking"):
+            self.last = {**self.last, "stop": "interrupted"}
         self.permission = None
         self.failures += 1
         self.record("crashed", code=code)
@@ -300,7 +322,7 @@ class Agent:
             self.set("failed", f"the adapter exited ({code}) {self.config.restarts} times in a row")
             return
         self.set("crashed", f"the adapter exited ({code})")
-        asyncio.create_task(self.restart())
+        spawn(self.restart())
 
     async def restart(self) -> None:
         await asyncio.sleep(self.config.backoff * self.failures)
@@ -308,6 +330,8 @@ class Agent:
             await self.open(resume=True)
         except Exception as e:
             self.set("failed", str(e))
+            if self.conn:
+                await self.conn.close()  # a half-opened adapter would outlive the supervisor: its own process group
 
     async def prompt(self, text: str, job: dict | None = None) -> dict:
         """A turn; a job's prompt names the job, so a session's log says which work it did."""
@@ -316,7 +340,7 @@ class Agent:
         self.record("prompt", text=text, **({"job": job} if job else {}))
         self.last = {"began": now(), "stop": None}
         self.set("busy")
-        asyncio.create_task(self.turn(text))
+        spawn(self.turn(text))
         return {}
 
     async def turn(self, text: str) -> None:
@@ -441,24 +465,40 @@ class Supervisor:
     def __init__(self, config: Config):
         self.config = config
         self.agents: dict[str, Agent] = {}
+        self.rates: dict[str, dict] = {}
 
     def save(self) -> None:
         tmp = self.config.agents.with_suffix(".tmp")
         tmp.write_text(json.dumps({n: a.public() for n, a in self.agents.items()}, indent=1))
         tmp.replace(self.config.agents)
 
+    def rate(self, window: str, info: dict) -> None:
+        """A rate-limit report from a turn, kept by its window for the app's usage forecast."""
+        if not self.config.rates:
+            return
+        self.rates[window] = {**info, "at": now()}
+        tmp = self.config.rates.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.rates, indent=1))
+        tmp.replace(self.config.rates)
+
     async def resume_all(self) -> None:
         try:
             known = json.loads(self.config.agents.read_text())
         except (FileNotFoundError, json.JSONDecodeError):
             known = {}
+        if self.config.rates:
+            try:
+                self.rates = json.loads(self.config.rates.read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                pass
         for name, a in known.items():
-            agent = self.agents[name] = Agent(self, name, a["agent"], a["cwd"], a.get("env"), a.get("session"), bool(a.get("chrome")))
+            agent = self.agents[name] = Agent(self, name, a["agent"], a["cwd"], a.get("env"), a.get("session"), bool(a.get("chrome")),
+                                              a.get("dirs"))
             agent.last = a.get("turn") or agent.last
-            if a.get("state") in ("busy", "asking"):
+            if a.get("state") in ("busy", "asking", "crashed"):
                 agent.record("interrupted", state=a["state"])
                 agent.last = {**agent.last, "stop": "interrupted"}
-            asyncio.create_task(self.opened(agent, resume=True))
+            spawn(self.opened(agent, resume=True))
         self.save()
 
     async def opened(self, agent: Agent, resume: bool) -> None:
@@ -481,7 +521,7 @@ class Supervisor:
                 raise RuntimeError(f"unknown agent {kind}")
             if not Path(req.get("cwd") or "").is_dir():
                 raise RuntimeError(f"no folder {req.get('cwd')}")
-            agent = self.agents[name] = Agent(self, name, kind, req["cwd"], req.get("env"))
+            agent = self.agents[name] = Agent(self, name, kind, req["cwd"], req.get("env"), dirs=req.get("dirs"))
             await self.opened(agent, resume=False)
             if agent.state == "failed":
                 del self.agents[name]
@@ -540,6 +580,7 @@ class Supervisor:
         except (FileNotFoundError, ConnectionRefusedError):
             path.unlink(missing_ok=True)
         server = await asyncio.start_unix_server(self.client, str(path))
+        os.chmod(path, 0o600)  # only this user drives the agents
         await self.resume_all()
         if stop is None:
             stop = asyncio.Event()
