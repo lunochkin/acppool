@@ -2,7 +2,7 @@
 `session` line, which says why (start, clear, run, lost, resume) and the folder and agent it can be resumed in; a job's
 prompt names the job, which is the app's: its name and anything else, as the app sent it. Each log is indexed once,
 then only what was appended (the index beside it, in `.index/`), so an app reads one session without its log's whole
-history."""
+history. `turns_since` reads each turn's usage the same way, for an app to keep."""
 
 import datetime
 import json
@@ -172,3 +172,48 @@ def fold(log: list[dict]) -> tuple[list[dict], list[dict]]:
                 if cur["steps"] and cur["steps"][-1]["kind"] == "say":
                     cur["final"] = cur["steps"].pop()["text"]
     return turns, loose
+
+
+def tokens(e: dict) -> dict[str, list[int]]:
+    """A turn's tokens by model, each [input, cache writes, cache reads, output]. Any ACP agent reports the turn's
+    `usage`; Claude's adapter also splits it by model, the models it runs in the background included."""
+    if e.get("models"):
+        return {m["model"]: [(m.get("token_count") or {}).get(k, 0) for k in
+                             ("inputTokens", "cachedWriteTokens", "cachedInputTokens", "outputTokens")] for m in e["models"]}
+    u = e.get("usage") or {}
+    n = [u.get(k, 0) for k in ("inputTokens", "cachedWriteTokens", "cachedReadTokens", "outputTokens")]
+    return {"?": n} if any(n) else {}
+
+
+def turns_since(logs: Path, read: dict) -> tuple[list[dict], dict]:
+    """The turns ended since the last read, oldest first per log: each its agent, when it began and ended (local),
+    its stop reason, cost and tokens by model. `read` is what the last call returned, `{}` the first time; the app
+    keeps it with the turns, in one transaction."""
+    read, out = dict(read), []
+    for log in sorted(logs.glob("*.jsonl")) if logs.exists() else []:
+        mark = dict(read.get(log.name) or {"offset": 0, "began": None})
+        size = log.stat().st_size
+        if size < mark["offset"]:  # a log made again for a new agent of the same name
+            mark = {"offset": 0, "began": None}
+        if size == mark["offset"]:
+            continue
+        with log.open("rb") as f:
+            f.seek(mark["offset"])
+            data = f.read()
+        end = data.rfind(b"\n") + 1  # a line still being written waits for the next read
+        for line in data[:end].splitlines():
+            if b'"prompt"' not in line and b'"turn"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if e.get("kind") == "prompt":
+                mark["began"] = local(e["at"])
+            elif e.get("kind") == "turn" and (models := tokens(e)):
+                at = local(e["at"])
+                out.append({"agent": log.stem, "began": mark["began"] or at, "at": at, "stop": e.get("stop"),
+                            "cost": e.get("cost"), "models": models})
+                mark["began"] = None
+        read[log.name] = {**mark, "offset": mark["offset"] + end}
+    return out, read

@@ -206,6 +206,74 @@ class Library(unittest.TestCase):
         self.assertTrue(pool.SqliteStore(d / "pool.db").read()[w]["held"])
 
 
+    def test_a_json_store_keeps_the_pool_for_every_process_and_writes_only_a_change(self):
+        from acppool import pool
+        d = Path(tempfile.mkdtemp(prefix="acppool-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        store = pool.JsonStore(d / "pool.json")
+        self.assertEqual(store.read(), {})
+        w = pool.join(store, set(), "/x", names=["w"])
+        mtime = (d / "pool.json").stat().st_mtime_ns
+        with store.changing():
+            pass
+        self.assertEqual((d / "pool.json").stat().st_mtime_ns, mtime)
+        pool.hold(store, w, True)
+        self.assertTrue(pool.JsonStore(d / "pool.json").read()[w]["held"])
+
+    def test_uploads_are_kept_once_and_read_into_the_prompt(self):
+        import base64
+        from acppool.uploads import Uploads
+        d = Path(tempfile.mkdtemp(prefix="acppool-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        up = Uploads(d)
+        png = up.save("shot.png", "image/png", base64.b64encode(b"\x89PNG fake").decode())
+        pdf = up.save("spec.pdf", "application/pdf", base64.b64encode(b"%PDF").decode())
+        self.assertEqual(up.save("again.png", "image/png", base64.b64encode(b"\x89PNG fake").decode())["id"], png["id"])
+        blocks = up.prompt(f"look {png['link']} and {pdf['link']} and ![gone](upload:0123456789abcdef.png)")
+        self.assertEqual([b["type"] for b in blocks], ["text", "image"])
+        self.assertIn(str(d / pdf["id"]), blocks[0]["text"])
+        self.assertIn("no longer kept", blocks[0]["text"])
+        self.assertEqual(len(up.prompt(png["link"], images=False)), 1)  # an agent that reads no images gets the path alone
+        self.assertIsNone(up.path_of("../pool.db"))
+        with self.assertRaises(ValueError):
+            up.save("x", "", "not base64!")
+
+    def test_turns_are_read_from_the_logs_once_each(self):
+        from acppool import sessions
+        d = Path(tempfile.mkdtemp(prefix="acppool-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        log = d / "w.jsonl"
+        lines = [{"kind": "prompt", "at": "2026-11-18T10:00:05+00:00", "text": "go"},
+                 {"kind": "turn", "at": "2026-11-18T10:01:00+00:00", "stop": "end_turn", "cost": 0.5,
+                  "usage": {"inputTokens": 3, "outputTokens": 4}}]
+        log.write_text("".join(json.dumps(e) + "\n" for e in lines) + '{"kind": "tu')  # the last line still being written
+        got, read = sessions.turns_since(d, {})
+        self.assertEqual(len(got), 1)
+        self.assertEqual((got[0]["agent"], got[0]["began"], got[0]["models"]),
+                         ("w", sessions.local("2026-11-18T10:00:05+00:00"), {"?": [3, 0, 0, 4]}))
+        self.assertEqual(sessions.turns_since(d, read)[0], [])
+        with log.open("a") as f:
+            f.write('rn", "at": "2026-11-18T10:02:00+00:00", "models": [{"model": "m", "token_count": {"outputTokens": 9}}]}\n')
+        self.assertEqual(sessions.turns_since(d, read)[0][0]["models"], {"m": [0, 0, 0, 9]})
+
+    def test_an_npm_adapter_is_found_when_an_agent_starts(self):
+        import os
+        from unittest import mock
+        from acppool import adapters, mcp
+        d = Path(tempfile.mkdtemp(prefix="acppool-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        command = adapters.npm(d, "@x/agent", var="TEST_NODE")
+        with mock.patch.dict(os.environ, {"TEST_NODE": "/bin/node"}):
+            with self.assertRaisesRegex(RuntimeError, "npm install"):
+                command()
+            (d / "node_modules" / "@x" / "agent" / "dist").mkdir(parents=True)
+            (d / "node_modules" / "@x" / "agent" / "dist" / "index.js").write_text("")
+            self.assertEqual(command(), ["/bin/node", str(d / "node_modules/@x/agent/dist/index.js")])
+        with mock.patch.dict(os.environ, {"HOME": "/h"}):
+            s = mcp.server("app", d / "tools.py", {"APP_AGENT": "w"}, passed=("HOME", "NOT_SET"))
+        self.assertEqual(s["env"], [{"name": "APP_AGENT", "value": "w"}, {"name": "HOME", "value": "/h"}])
+
+
 class AskSeveral(unittest.TestCase):
     """Several questions go in one ask, answered together; one alone is asked as one."""
 

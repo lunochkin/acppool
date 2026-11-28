@@ -17,10 +17,18 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 from acppool import pool
 from acppool.pool import SqliteStore, Store
+
+def server(name: str, script: Path, env: dict[str, str], passed: tuple[str, ...] = ("HOME", "PATH")) -> dict:
+    """An MCP server as `Config.servers` gives it: a Python script, the agent starts with these variables and those
+    passed from the supervisor's environment."""
+    env = env | {k: os.environ[k] for k in passed if k in os.environ}
+    return {"name": name, "command": sys.executable, "args": [str(script)], "env": [{"name": k, "value": v} for k, v in env.items()]}
+
 
 LIST = {"type": "array", "items": {"type": "string"}}
 

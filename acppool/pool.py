@@ -4,11 +4,12 @@ busy or asking a permission; `acppool.push` sends it what comes next. A job is t
 other field the app gives it, carried as given.
 
 The pool lives in a `Store`: anything that reads it whole and changes it in one transaction. `SqliteStore` keeps it in
-a file of its own, `MemoryStore` in the process; an app with a database of its own writes one over it."""
+a file of its own, `JsonStore` in a JSON file, `MemoryStore` in the process; an app with a database of its own writes one over it."""
 
 import contextlib
 import copy
 import datetime
+import fcntl
 import json
 import random
 import sqlite3
@@ -89,6 +90,33 @@ class SqliteStore:
             conn.executemany(f"DELETE FROM {self.table} WHERE name = ?", [(n,) for n in before if n not in pool])
             conn.executemany(f"INSERT OR REPLACE INTO {self.table} (name, data) VALUES (?, ?)",
                              [(n, json.dumps(w)) for n, w in pool.items() if before.get(n) != w])
+
+
+class JsonStore:
+    """One JSON file, locked for each change (POSIX `flock`), so every process can open it; written whole, and only
+    when it changed."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def read(self) -> dict[str, dict]:
+        try:
+            return json.loads(self.path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    @contextlib.contextmanager
+    def changing(self) -> Iterator[dict[str, dict]]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path.with_suffix(".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            before = self.read()
+            pool = copy.deepcopy(before)
+            yield pool
+            if pool != before:
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(pool, indent=1))
+                tmp.replace(self.path)
 
 
 def now() -> str:
