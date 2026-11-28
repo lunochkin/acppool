@@ -7,6 +7,8 @@ gives them work and a human who oversees them. Standard library only.
   each session on start, and logs every event to `sessions/<name>.jsonl`. `client` is the app's side of it.
 - `claude`: Claude Code's ACP adapter as an agent kind; `installed(folder)` runs it from the app's npm install.
 - `adapters`: an adapter installed with npm: Node, and the package's script.
+- `codex`: Codex through Zed's ACP adapter (`@zed-industries/codex-acp`), each session set to edit its folder
+  (`Kind.options`, ACP's session config options); no message during a turn, so one waits for the turn's end.
 - `pool`: the members, their jobs and queues, over a swappable `Store` (SQLite, a JSON file, or memory).
 - `push`: each idle agent sent what comes next (an answer, a message, the end of a run it waits on, its next job),
   through an `App` whose hooks say what a job is.

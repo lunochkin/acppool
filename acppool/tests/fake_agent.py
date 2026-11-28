@@ -1,20 +1,25 @@
 """An ACP agent in miniature, for the tests: "slow" waits for a steer or a cancel, "ask" asks a permission, "die"
-exits; anything else is echoed, with a tool call and the usage the adapter reports."""
+exits, "options" says the session's config options (the value "bad" is refused); anything else is echoed, with a tool
+call and the usage the adapter reports."""
 import json, os, sys
 def out(m): sys.stdout.write(json.dumps({"jsonrpc": "2.0", **m}) + "\n"); sys.stdout.flush()
 def chunk(sid, text): out({"method": "session/update", "params": {"sessionId": sid, "update": {
     "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
 def end(rid, stop="end_turn"): out({"id": rid, "result": {"stopReason": stop, "usage": {"totalTokens": 7}}})
-n, slow, asking, spent = 0, None, None, 0.0
+n, slow, asking, spent, options = 0, None, None, 0.0, {}
 for line in sys.stdin:
     m = json.loads(line); method, p = m.get("method"), m.get("params") or {}
     if method == "initialize": out({"id": m["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif method == "session/new": n += 1; out({"id": m["id"], "result": {"sessionId": f"s{os.getpid()}-{n}"}})
     elif method == "session/resume" and p.get("sessionId") == "lost": out({"id": m["id"], "error": {"code": -32603, "message": "no transcript"}})
     elif method in ("session/resume", "session/close"): out({"id": m["id"], "result": {}})
+    elif method == "session/set_config_option":
+        if p["value"] == "bad": out({"id": m["id"], "error": {"code": -32602, "message": "no such value"}})
+        else: options[p["sessionId"]] = {**options.get(p["sessionId"], {}), p["configId"]: p["value"]}; out({"id": m["id"], "result": {}})
     elif method == "session/prompt":
         sid, text = p["sessionId"], p["prompt"][0]["text"]
         if text == "die": sys.exit(3)
+        if text == "options": chunk(sid, json.dumps(options.get(sid, {}))); end(m["id"]); continue
         if text == "slow": slow = (m["id"], sid)
         elif text == "ask":
             asking = (m["id"], sid)

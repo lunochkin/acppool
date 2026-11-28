@@ -73,3 +73,6 @@ class SupervisorCase(unittest.TestCase):
 
     def log(self):
         return self.events()[0]
+
+    def events_of(self, name: str) -> list[dict]:
+        return client.events(self.config.logs, name, 0)[0]

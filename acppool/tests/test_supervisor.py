@@ -152,5 +152,48 @@ class Supervising(SupervisorCase):
         self.until(lambda: self.live().get("d", {}).get("state") == "idle")
         self.assertEqual(self.live()["d"]["dirs"], ["/tmp"])
 
+    def test_a_kinds_session_options_are_set_on_every_session_it_opens(self):
+        self.config.kinds["opts"] = supervisor.Kind(command=self.fake.command, options={"mode": "auto", "model": "m"})
+        self.call("start", name="o", agent="opts", cwd=self.dir.name)
+        self.until(lambda: self.live().get("o", {}).get("state") == "idle")
+
+        def options():
+            n = [e["kind"] for e in self.events_of("o")].count("turn")
+            self.call("prompt", name="o", text="options")
+            self.until(lambda: [e["kind"] for e in self.events_of("o")].count("turn") == n + 1)
+            return json.loads([e for e in self.events_of("o") if e["kind"] == "message"][-1]["text"])
+
+        self.assertEqual(options(), {"mode": "auto", "model": "m"})
+        self.call("reset", name="o")
+        self.assertEqual(options(), {"mode": "auto", "model": "m"})
+        self.halt()
+        self.serve()  # a new adapter resumes the session: it starts at its own defaults again
+        self.until(lambda: [e["kind"] for e in self.events_of("o")].count("resumed") == 1)
+        self.until(lambda: self.live().get("o", {}).get("state") == "idle")
+        self.assertEqual(options(), {"mode": "auto", "model": "m"})
+
+    def test_an_option_the_adapter_refuses_fails_the_start_with_its_reason(self):
+        self.config.kinds["bad"] = supervisor.Kind(command=self.fake.command, options={"model": "bad"})
+        with self.assertRaisesRegex(RuntimeError, "no such value"):
+            self.call("start", name="b", agent="bad", cwd=self.dir.name)
+        self.assertNotIn("b", self.live())  # a start that fails leaves no agent behind
+
+    def test_codex_works_in_its_folder_and_takes_no_message_mid_turn(self):
+        from acppool import codex
+        k = codex.codex(lambda: ["codex-acp"])
+        self.assertEqual((k.options, k.steer, k.chrome), ({"mode": "auto"}, None, False))
+        self.assertEqual(codex.codex(lambda: [], model="gpt-5.5").options, {"mode": "auto", "model": "gpt-5.5"})
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, mock.patch("platform.system", return_value="Darwin"), \
+                mock.patch("platform.machine", return_value="arm64"):
+            with self.assertRaisesRegex(RuntimeError, "npm install"):
+                codex.binary(Path(d))()
+            exe = Path(d, "node_modules", "@zed-industries", "codex-acp-darwin-arm64", "bin", "codex-acp")
+            exe.parent.mkdir(parents=True)
+            exe.write_text("")
+            self.assertEqual(codex.installed(Path(d)).command(), [str(exe)])
+
     def test_the_socket_is_the_users_alone(self):
         self.assertEqual(self.sock.stat().st_mode & 0o777, 0o600)

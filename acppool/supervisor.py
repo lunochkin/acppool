@@ -46,6 +46,7 @@ class Kind:
     meta: Callable[["Agent", list[dict]], dict] | None = None  # a session's _meta, from the agent and its MCP servers
     chrome: bool = False  # whether it runs Claude in Chrome
     rate: Callable[[dict], tuple[str, dict] | None] | None = None  # a usage update's rate-limit report: its window and what it says
+    options: dict[str, str] = dataclasses.field(default_factory=dict)  # session config options set on each session it opens
 
 
 @dataclass
@@ -216,23 +217,35 @@ class Agent:
         if resume and self.session:
             try:
                 await self.conn.call("session/resume", {"sessionId": self.session, **self.setup()})
-                self.record("resumed", session=self.session)
-                self.spent = None
             except (RuntimeError, asyncio.TimeoutError) as e:
                 # a session cleared and never prompted has no transcript to resume: it held nothing. Any other is lost
                 # with what it held, so the turn it ran counts as interrupted: the app sends its job again
                 old = self.session
-                self.session = (await self.conn.call("session/new", self.setup()))["sessionId"]
+                self.session = await self.new_session()
                 self.began("lost", previous=old, lost=str(e) or type(e).__name__)
                 self.usage, self.spent = {}, 0.0
                 if "Resource not found" not in str(e):
                     self.last = {**self.last, "stop": "interrupted"}
+            else:
+                await self.configure(self.session)
+                self.record("resumed", session=self.session)
+                self.spent = None
         else:
-            self.session = (await self.conn.call("session/new", self.setup()))["sessionId"]
+            self.session = await self.new_session()
             self.began("start")
             self.usage, self.spent = {}, 0.0
         self.failures = 0
         self.set("idle")
+
+    async def new_session(self) -> str:
+        session = (await self.conn.call("session/new", self.setup()))["sessionId"]
+        await self.configure(session)
+        return session
+
+    async def configure(self, session: str) -> None:
+        """The kind's session options, set again on every session: an adapter starts each at its own defaults."""
+        for option, value in self.config.kinds[self.kind].options.items():
+            await self.conn.call("session/set_config_option", {"sessionId": session, "configId": option, "value": value}, timeout=30)
 
     def began(self, why: str, **data) -> None:
         """A session's first line in the log: it cuts the log into sessions, each with why it began (start, clear,
@@ -406,7 +419,7 @@ class Agent:
             raise RuntimeError(f"{self.name} is {self.state}: cancel its turn first")
         old = self.session
         await self.close(old)
-        self.session = (await self.conn.call("session/new", self.setup()))["sessionId"]
+        self.session = await self.new_session()
         self.began(why, previous=old, run=run)
         self.usage, self.spent = {}, 0.0
         self.set("idle")
@@ -420,6 +433,7 @@ class Agent:
         if session == self.session:
             return {"session": session}
         await self.conn.call("session/resume", {"sessionId": session, **self.setup()})
+        await self.configure(session)
         old, self.session = self.session, session
         await self.close(old)
         self.began("resume", previous=old, run=run)
