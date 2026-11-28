@@ -174,6 +174,8 @@ class Agent:
         self.session, self.state, self.since, self.error = session, "starting", now(), None
         self.permission: dict | None = None
         self.images = False  # whether its adapter reads images in a prompt, as it said on initialize
+        self.loads = False  # whether its adapter loads a session, for one that cannot resume it
+        self.loading = False  # a load replays the session's history: none of it is logged again
         self.usage: dict = {}
         self.spent: float | None = None  # the session's cost so far, as the adapter last reported it; unknown after a resume
         self.conn: Connection | None = None
@@ -214,9 +216,10 @@ class Agent:
         init = await self.conn.call("initialize", {"protocolVersion": PROTOCOL, "clientCapabilities": {
             "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
         self.images = bool(((init or {}).get("agentCapabilities") or {}).get("promptCapabilities", {}).get("image"))
+        self.loads = bool(((init or {}).get("agentCapabilities") or {}).get("loadSession"))
         if resume and self.session:
             try:
-                await self.conn.call("session/resume", {"sessionId": self.session, **self.setup()})
+                await self.restore(self.session)
             except (RuntimeError, asyncio.TimeoutError) as e:
                 # a session cleared and never prompted has no transcript to resume: it held nothing. Any other is lost
                 # with what it held, so the turn it ran counts as interrupted: the app sends its job again
@@ -236,6 +239,21 @@ class Agent:
             self.usage, self.spent = {}, 0.0
         self.failures = 0
         self.set("idle")
+
+    async def restore(self, session: str) -> None:
+        """An earlier session taken up in this adapter: resumed, or, by an agent that cannot resume one but loads it,
+        loaded, the history it replays left out of the log."""
+        try:
+            await self.conn.call("session/resume", {"sessionId": session, **self.setup()})
+            return
+        except RuntimeError as e:
+            if "Method not found" not in str(e) or not self.loads:
+                raise
+        self.loading = True
+        try:
+            await self.conn.call("session/load", {"sessionId": session, **self.setup()})
+        finally:
+            self.loading = False
 
     async def new_session(self) -> str:
         session = (await self.conn.call("session/new", self.setup()))["sessionId"]
@@ -267,6 +285,8 @@ class Agent:
             return
         u = msg["params"]["update"]
         kind = u.get("sessionUpdate")
+        if self.loading and kind != "usage_update":  # the history a load replays, already in the log
+            return
         if kind in ("agent_message_chunk", "agent_thought_chunk"):
             if u.get("content", {}).get("type") == "text":
                 self.text["message" if kind == "agent_message_chunk" else "thought"].append(u["content"]["text"])
@@ -436,7 +456,7 @@ class Agent:
             raise RuntimeError(f"{self.name} is {self.state}: cancel its turn first")
         if session == self.session:
             return {"session": session}
-        await self.conn.call("session/resume", {"sessionId": session, **self.setup()})
+        await self.restore(session)
         await self.configure(session)
         old, self.session = self.session, session
         await self.close(old)

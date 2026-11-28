@@ -194,5 +194,22 @@ class Supervising(SupervisorCase):
         self.call("steer", name="w", text="now")
         self.until(lambda: any(e["kind"] == "turn" for e in self.log()))
 
+    def test_an_agent_that_only_loads_a_session_takes_it_up_without_logging_its_history_again(self):
+        import sys
+        from acppool.tests.base import FAKE
+        self.config.kinds["loader"] = supervisor.Kind(command=lambda: [sys.executable, str(FAKE), "--load-only"])
+        self.call("start", name="l", agent="loader", cwd=self.dir.name)
+        self.until(lambda: self.live().get("l", {}).get("state") == "idle")
+        first = self.live()["l"]["session"]
+        self.call("prompt", name="l", text="hi")
+        self.until(lambda: any(e["kind"] == "turn" for e in self.events_of("l")))
+        self.halt()
+        self.serve()
+        self.until(lambda: "resumed" in [e["kind"] for e in self.events_of("l")])
+        self.until(lambda: self.live().get("l", {}).get("state") == "idle")
+        self.assertEqual(self.live()["l"]["session"], first)
+        self.assertEqual([e["text"] for e in self.events_of("l") if e["kind"] == "message"], ["echo:hi"])
+        self.assertEqual(self.live()["l"]["usage"], {"used": 9, "size": 100})  # what it says of the session now is kept
+
     def test_the_socket_is_the_users_alone(self):
         self.assertEqual(self.sock.stat().st_mode & 0o777, 0o600)

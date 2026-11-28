@@ -1,5 +1,5 @@
 """An ACP agent in miniature, for the tests: "slow" waits for a steer or a cancel, "ask" asks a permission, "die"
-exits, "options" says the session's config options (the value "bad" is refused), a steer "late" finds its turn over; anything else is echoed, with a tool
+exits, "options" says the session's config options (the value "bad" is refused), a steer "late" finds its turn over; with --load-only it loads a session, replaying it, and cannot resume one; anything else is echoed, with a tool
 call and the usage the adapter reports."""
 import json, os, sys
 def out(m): sys.stdout.write(json.dumps({"jsonrpc": "2.0", **m}) + "\n"); sys.stdout.flush()
@@ -7,10 +7,17 @@ def chunk(sid, text): out({"method": "session/update", "params": {"sessionId": s
     "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
 def end(rid, stop="end_turn"): out({"id": rid, "result": {"stopReason": stop, "usage": {"totalTokens": 7}}})
 n, slow, asking, spent, options = 0, None, None, 0.0, {}
+LOAD_ONLY = "--load-only" in sys.argv  # an agent that cannot resume a session, only load it
 for line in sys.stdin:
     m = json.loads(line); method, p = m.get("method"), m.get("params") or {}
     if method == "initialize": out({"id": m["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
     elif method == "session/new": n += 1; out({"id": m["id"], "result": {"sessionId": f"s{os.getpid()}-{n}"}})
+    elif method == "session/resume" and LOAD_ONLY: out({"id": m["id"], "error": {"code": -32601, "message": "Method not found"}})
+    elif method == "session/load":
+        out({"method": "session/update", "params": {"sessionId": p["sessionId"], "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "old"}}}})
+        chunk(p["sessionId"], "replayed")
+        out({"method": "session/update", "params": {"sessionId": p["sessionId"], "update": {"sessionUpdate": "usage_update", "used": 9, "size": 100}}})
+        out({"id": m["id"], "result": {}})
     elif method == "session/resume" and p.get("sessionId") == "lost": out({"id": m["id"], "error": {"code": -32603, "message": "no transcript"}})
     elif method in ("session/resume", "session/close"): out({"id": m["id"], "result": {}})
     elif method == "session/set_config_option":
