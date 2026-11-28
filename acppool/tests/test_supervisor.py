@@ -211,5 +211,12 @@ class Supervising(SupervisorCase):
         self.assertEqual([e["text"] for e in self.events_of("l") if e["kind"] == "message"], ["echo:hi"])
         self.assertEqual(self.live()["l"]["usage"], {"used": 9, "size": 100})  # what it says of the session now is kept
 
+    def test_claudes_own_options_go_with_the_app_tools_allowed(self):
+        a = supervisor.Agent(supervisor.Supervisor(self.config), "x", "claude", self.dir.name)
+        servers = [{"name": "pool"}]
+        k = claude.claude(lambda: [], {"settingSources": ["project"], "allowedTools": ["Bash"]})
+        self.assertEqual(k.meta(a, servers), {"claudeCode": {"options": {"allowedTools": ["mcp__pool", "Bash"], "settingSources": ["project"]}}})
+        self.assertEqual(claude.claude(lambda: []).meta(a, servers), {"claudeCode": {"options": {"allowedTools": ["mcp__pool"]}}})
+
     def test_the_socket_is_the_users_alone(self):
         self.assertEqual(self.sock.stat().st_mode & 0o777, 0o600)

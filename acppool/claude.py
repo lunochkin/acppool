@@ -11,8 +11,12 @@ PACKAGE = "@agentclientprotocol/claude-agent-acp"
 STEER = "_session/steering"  # the adapter's extension for a message into a running turn
 
 
-def meta(agent: Agent, servers: list[dict]) -> dict:
-    options = {"allowedTools": [f"mcp__{s['name']}" for s in servers]} | ({"extraArgs": {"chrome": ""}} if agent.chrome else {})
+def meta(agent: Agent, servers: list[dict], extra: dict | None = None) -> dict:
+    """The session's Agent SDK options: the app's MCP tools allowed, Chrome when on, and the kind's own `extra`
+    (its allowedTools added to the MCP tools; settingSources, say, to leave the user's own settings out)."""
+    extra = dict(extra or {})
+    tools = [f"mcp__{s['name']}" for s in servers] + list(extra.pop("allowedTools", []))
+    options = {"allowedTools": tools} | ({"extraArgs": {"chrome": ""}} if agent.chrome else {}) | extra
     return {"claudeCode": {"options": options}}
 
 
@@ -22,11 +26,12 @@ def rate(update: dict) -> tuple[str, dict] | None:
     return (info["rateLimitType"], info) if info and info.get("rateLimitType") else None
 
 
-def claude(command: Callable[[], list[str]]) -> Kind:
-    """The kind, run by the adapter's command line: the app knows where it installed it."""
-    return Kind(command=command, steer=STEER, meta=meta, chrome=True, rate=rate)
+def claude(command: Callable[[], list[str]], options: dict | None = None) -> Kind:
+    """The kind, run by the adapter's command line: the app knows where it installed it. `options` are Agent SDK
+    options for every session."""
+    return Kind(command=command, steer=STEER, meta=lambda agent, servers: meta(agent, servers, options), chrome=True, rate=rate)
 
 
-def installed(folder: Path, var: str = "ACPPOOL_NODE") -> Kind:
+def installed(folder: Path, var: str = "ACPPOOL_NODE", options: dict | None = None) -> Kind:
     """The kind, with the adapter npm installed in the folder (a package.json there pins its version)."""
-    return claude(npm(folder, PACKAGE, var=var))
+    return claude(npm(folder, PACKAGE, var=var), options)

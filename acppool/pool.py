@@ -54,16 +54,22 @@ class SqliteStore:
 
     def __init__(self, path: Path, table: str = "pool"):
         self.path, self.table = Path(path), table
-        self.wal = False
+        self.ready, self.lock = False, threading.Lock()
+
+    def _prepare(self, conn) -> None:
+        """WAL (kept by the file: readers then never wait on a writer) and the table, once, by one thread: a second
+        connection setting WAL meanwhile would find the file locked."""
+        with self.lock:
+            if not self.ready:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(f"CREATE TABLE IF NOT EXISTS {self.table} (name TEXT PRIMARY KEY, data TEXT NOT NULL)")
+                self.ready = True
 
     @contextlib.contextmanager
     def _opened(self, write: bool):
         conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         try:
-            if not self.wal:  # kept by the file: readers then never wait on a writer
-                conn.execute("PRAGMA journal_mode=WAL")
-                self.wal = True
-            conn.execute(f"CREATE TABLE IF NOT EXISTS {self.table} (name TEXT PRIMARY KEY, data TEXT NOT NULL)")
+            self._prepare(conn)
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
                 yield conn

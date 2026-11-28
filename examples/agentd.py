@@ -1,0 +1,36 @@
+"""The example board's supervisor: its state in examples/.board, two agent kinds, and the pool's own MCP tools (ask,
+wait) given to every session. The board starts it when none answers; it outlives the board, and so do its turns.
+
+    python3 examples/agentd.py
+"""
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT.parent))  # acppool itself, uninstalled
+
+from acppool import claude, supervisor  # noqa: E402
+from acppool.tests.base import FAKE  # noqa: E402
+
+STATE = ROOT / ".board"
+DB = STATE / "pool.db"
+KINDS = {
+    # npm install in examples/acp once. The worker leaves out your own Claude Code settings and CLAUDE.md, so it acts
+    # the same on any machine, and may run commands and write files in its folder without asking.
+    "claude": claude.installed(ROOT / "acp", options={"settingSources": ["project"], "allowedTools": ["Bash", "Write", "Edit"]}),
+    "fake": supervisor.Kind(command=lambda: [sys.executable, str(FAKE)], steer="_session/steering"),  # echoes; no setup
+}
+
+
+def servers(name: str) -> list[dict]:
+    """The pool's tools, ask and wait, for the agent of that name."""
+    env = {"ACPPOOL_AGENT": name, "PYTHONPATH": str(ROOT.parent)}
+    return [{"name": "pool", "command": sys.executable, "args": ["-m", "acppool.mcp", "--store", str(DB)],
+             "env": [{"name": k, "value": v} for k, v in env.items()]}]
+
+
+CONFIG = supervisor.Config.under(STATE, kinds=KINDS, servers=servers)
+
+if __name__ == "__main__":
+    supervisor.main(CONFIG)

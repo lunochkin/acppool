@@ -206,6 +206,30 @@ class Library(unittest.TestCase):
         self.assertTrue(pool.SqliteStore(d / "pool.db").read()[w]["held"])
 
 
+    def test_a_sqlite_store_first_opened_by_two_threads_at_once_prepares_its_file_once(self):
+        import threading
+        from acppool import pool
+        d = Path(tempfile.mkdtemp(prefix="acppool-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        errors = []
+        for i in range(50):  # unguarded, about one run in five found the file locked
+            store, go = pool.SqliteStore(d / f"{i}.db"), threading.Barrier(2)
+
+            def first(use):
+                go.wait()
+                try:
+                    use()
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+
+            ts = [threading.Thread(target=first, args=(store.read,)),
+                  threading.Thread(target=first, args=(lambda: pool.join(store, set(), "/x"),))]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(10)
+        self.assertEqual(errors, [])
+
     def test_a_json_store_keeps_the_pool_for_every_process_and_writes_only_a_change(self):
         from acppool import pool
         d = Path(tempfile.mkdtemp(prefix="acppool-"))
@@ -282,13 +306,13 @@ class Library(unittest.TestCase):
                {"kind": "tool", "at": "3", "id": "t", "name": "Bash", "title": "`ls`"},
                {"kind": "tool_done", "at": "4", "id": "t", "status": "failed", "output": '[{"type": "text", "text": "no such"}]'},
                {"kind": "tool_done", "at": "4", "id": "u", "status": "completed", "output": ""},
-               {"kind": "message", "at": "5", "text": "x" * 700}, {"kind": "thought", "at": "5", "text": "hm"},
+               {"kind": "tool", "at": "4", "id": "v", "name": "ToolSearch", "title": "ToolSearch"}, {"kind": "message", "at": "5", "text": "x" * 700}, {"kind": "thought", "at": "5", "text": "hm"},
                {"kind": "permission", "at": "6", "tool": "Write"}, {"kind": "crashed", "at": "7"}]
         got = client.steps(log)
         self.assertEqual([(s["kind"], s["text"][:20]) for s in got],
-                         [("human", "do it"), ("tool", "Bash: `ls`"), ("error", "no such"), ("say", "x" * 20),
+                         [("human", "do it"), ("tool", "Bash: `ls`"), ("error", "no such"), ("tool", "ToolSearch"), ("say", "x" * 20),
                           ("sys", "asks permission: Wri"), ("sys", "crashed")])
-        self.assertEqual(len(got[3]["text"]), 601)
+        self.assertEqual(len(got[4]["text"]), 601)
 
 class AskSeveral(unittest.TestCase):
     """Several questions go in one ask, answered together; one alone is asked as one."""

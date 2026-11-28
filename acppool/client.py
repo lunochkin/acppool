@@ -95,10 +95,16 @@ def last_step(logs: Path, name: str) -> dict | None:
         except json.JSONDecodeError:
             continue
         if e.get("kind") == "tool":
-            return {"kind": "tool", "text": f"{e.get('name') or 'tool'}: {e.get('title') or ''}".strip(": "), "at": e["at"]}
+            return {"kind": "tool", "text": tool_line(e), "at": e["at"]}
         if e.get("kind") == "message" and e.get("text", "").strip():
             return {"kind": "say", "text": e["text"].strip().split("\n")[0], "at": e["at"]}
     return None
+
+
+def tool_line(e: dict) -> str:
+    """A tool event as one line: its name and its title, the title alone when it repeats the name."""
+    name, title = e.get("name") or "tool", (e.get("title") or "").strip()
+    return name if title in ("", name) else f"{name}: {title}"
 
 
 def _clip(text: str, n: int) -> str:
@@ -120,7 +126,7 @@ def steps(events: list[dict]) -> list[dict]:
         elif k == "message" and e.get("text", "").strip():
             out.append({"kind": "say", "text": _clip(e["text"], 600), "at": at})
         elif k == "tool":
-            out.append({"kind": "tool", "text": _clip(f"{e.get('name') or 'tool'}: {e.get('title') or ''}".strip(": "), 260), "at": at})
+            out.append({"kind": "tool", "text": _clip(tool_line(e), 260), "at": at})
         elif k == "tool_done" and (text := _clip(unwrapped(e.get("output") or ""), 200)):
             out.append({"kind": "error" if e.get("status") == "failed" else "result", "text": text, "at": at})
         elif k == "permission":
