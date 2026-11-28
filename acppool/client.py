@@ -2,8 +2,11 @@
 from the files it keeps, so a reader never waits on it."""
 
 import json
+import re
 import socket
 from pathlib import Path
+
+from acppool.sessions import unwrapped
 
 OPS = {"status", "start", "prompt", "steer", "cancel", "answer", "reset", "resume", "chrome", "stop"}
 
@@ -96,3 +99,32 @@ def last_step(logs: Path, name: str) -> dict | None:
         if e.get("kind") == "message" and e.get("text", "").strip():
             return {"kind": "say", "text": e["text"].strip().split("\n")[0], "at": e["at"]}
     return None
+
+
+def _clip(text: str, n: int) -> str:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text if len(text) <= n else text[:n] + "…"
+
+
+SYS = ("crashed", "failed", "interrupted", "resumed", "cancel")  # what befalls an agent, as its log names it
+
+
+def steps(events: list[dict]) -> list[dict]:
+    """A log's events as compact steps, each one line, in `last_step`'s kinds: what the agent was sent (human), what it
+    says, the tools it runs and what they gave back (result, error), and what befell it (sys)."""
+    out = []
+    for e in events:
+        k, at = e.get("kind"), e.get("at", "")
+        if k == "prompt":
+            out.append({"kind": "human", "text": _clip(e.get("text", ""), 400), "at": at})
+        elif k == "message" and e.get("text", "").strip():
+            out.append({"kind": "say", "text": _clip(e["text"], 600), "at": at})
+        elif k == "tool":
+            out.append({"kind": "tool", "text": _clip(f"{e.get('name') or 'tool'}: {e.get('title') or ''}".strip(": "), 260), "at": at})
+        elif k == "tool_done" and (text := _clip(unwrapped(e.get("output") or ""), 200)):
+            out.append({"kind": "error" if e.get("status") == "failed" else "result", "text": text, "at": at})
+        elif k == "permission":
+            out.append({"kind": "sys", "text": f"asks permission: {e.get('tool') or ''}".strip(": "), "at": at})
+        elif k in SYS:
+            out.append({"kind": "sys", "text": k, "at": at})
+    return out

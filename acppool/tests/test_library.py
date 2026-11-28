@@ -274,6 +274,20 @@ class Library(unittest.TestCase):
         self.assertEqual(s["env"], [{"name": "APP_AGENT", "value": "w"}, {"name": "HOME", "value": "/h"}])
 
 
+    def test_a_log_reads_as_compact_steps(self):
+        from acppool import client
+        log = [{"kind": "session", "at": "1"}, {"kind": "prompt", "at": "2", "text": "do\n  it"},
+               {"kind": "tool", "at": "3", "id": "t", "name": "Bash", "title": "`ls`"},
+               {"kind": "tool_done", "at": "4", "id": "t", "status": "failed", "output": '[{"type": "text", "text": "no such"}]'},
+               {"kind": "tool_done", "at": "4", "id": "u", "status": "completed", "output": ""},
+               {"kind": "message", "at": "5", "text": "x" * 700}, {"kind": "thought", "at": "5", "text": "hm"},
+               {"kind": "permission", "at": "6", "tool": "Write"}, {"kind": "crashed", "at": "7"}]
+        got = client.steps(log)
+        self.assertEqual([(s["kind"], s["text"][:20]) for s in got],
+                         [("human", "do it"), ("tool", "Bash: `ls`"), ("error", "no such"), ("say", "x" * 20),
+                          ("sys", "asks permission: Wri"), ("sys", "crashed")])
+        self.assertEqual(len(got[3]["text"]), 601)
+
 class AskSeveral(unittest.TestCase):
     """Several questions go in one ask, answered together; one alone is asked as one."""
 
