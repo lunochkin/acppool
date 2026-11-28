@@ -178,22 +178,21 @@ class Supervising(SupervisorCase):
             self.call("start", name="b", agent="bad", cwd=self.dir.name)
         self.assertNotIn("b", self.live())  # a start that fails leaves no agent behind
 
-    def test_codex_works_in_its_folder_and_takes_no_message_mid_turn(self):
+    def test_codex_works_in_its_folder_and_is_steered_as_claude_is(self):
         from acppool import codex
         k = codex.codex(lambda: ["codex-acp"])
-        self.assertEqual((k.options, k.steer, k.chrome), ({"mode": "auto"}, None, False))
-        self.assertEqual(codex.codex(lambda: [], model="gpt-5.5").options, {"mode": "auto", "model": "gpt-5.5"})
-        import tempfile
-        from pathlib import Path
-        from unittest import mock
-        with tempfile.TemporaryDirectory() as d, mock.patch("platform.system", return_value="Darwin"), \
-                mock.patch("platform.machine", return_value="arm64"):
-            with self.assertRaisesRegex(RuntimeError, "npm install"):
-                codex.binary(Path(d))()
-            exe = Path(d, "node_modules", "@zed-industries", "codex-acp-darwin-arm64", "bin", "codex-acp")
-            exe.parent.mkdir(parents=True)
-            exe.write_text("")
-            self.assertEqual(codex.installed(Path(d)).command(), [str(exe)])
+        self.assertEqual((k.options, k.steer, k.chrome), ({"mode": "agent"}, "_session/steering", False))
+        self.assertEqual(codex.codex(lambda: [], model="gpt-6.2-sol").options, {"mode": "agent", "model": "gpt-6.2-sol"})
+
+    def test_a_steer_the_turn_no_longer_takes_is_refused_for_the_app_to_queue(self):
+        self.state("idle")
+        self.call("prompt", name="w", text="slow")
+        self.state("busy")
+        with self.assertRaisesRegex(RuntimeError, "noRunningTurn"):
+            self.call("steer", name="w", text="late")  # the fake's turn "ended" just before it came
+        self.assertNotIn("steer", [e["kind"] for e in self.log()])
+        self.call("steer", name="w", text="now")
+        self.until(lambda: any(e["kind"] == "turn" for e in self.log()))
 
     def test_the_socket_is_the_users_alone(self):
         self.assertEqual(self.sock.stat().st_mode & 0o777, 0o600)

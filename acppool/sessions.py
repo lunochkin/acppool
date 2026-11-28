@@ -176,10 +176,12 @@ def fold(log: list[dict]) -> tuple[list[dict], list[dict]]:
 
 def tokens(e: dict) -> dict[str, list[int]]:
     """A turn's tokens by model, each [input, cache writes, cache reads, output]. Any ACP agent reports the turn's
-    `usage`; Claude's adapter also splits it by model, the models it runs in the background included."""
+    `usage`; Claude's and Codex's adapters also split it by model, Claude's the models it runs in the background included."""
     if e.get("models"):
-        return {m["model"]: [(m.get("token_count") or {}).get(k, 0) for k in
-                             ("inputTokens", "cachedWriteTokens", "cachedInputTokens", "outputTokens")] for m in e["models"]}
+        def n(c: dict) -> list[int]:  # Codex's adapter names cache writes cacheWriteInputTokens
+            return [c.get("inputTokens", 0), c.get("cachedWriteTokens", c.get("cacheWriteInputTokens", 0)),
+                    c.get("cachedInputTokens", 0), c.get("outputTokens", 0)]
+        return {m["model"]: n(m.get("token_count") or {}) for m in e["models"]}
     u = e.get("usage") or {}
     n = [u.get(k, 0) for k in ("inputTokens", "cachedWriteTokens", "cachedReadTokens", "outputTokens")]
     return {"?": n} if any(n) else {}

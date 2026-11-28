@@ -1,5 +1,5 @@
 """An ACP agent in miniature, for the tests: "slow" waits for a steer or a cancel, "ask" asks a permission, "die"
-exits, "options" says the session's config options (the value "bad" is refused); anything else is echoed, with a tool
+exits, "options" says the session's config options (the value "bad" is refused), a steer "late" finds its turn over; anything else is echoed, with a tool
 call and the usage the adapter reports."""
 import json, os, sys
 def out(m): sys.stdout.write(json.dumps({"jsonrpc": "2.0", **m}) + "\n"); sys.stdout.flush()
@@ -33,6 +33,8 @@ for line in sys.stdin:
                  "cost": {"amount": spent, "currency": "USD"},
                  "_meta": {"_claude/rateLimit": {"rateLimitType": "five_hour", "status": "allowed"}}}}})
             chunk(sid, "echo:"); chunk(sid, text); end(m["id"])
+    elif method == "_session/steering" and p["prompt"][0]["text"] == "late" and (p.get("_meta") or {}).get("steering", {}).get("idleBehavior") == "promptRequired":
+        out({"id": m["id"], "result": {"outcome": "promptRequired", "reason": "noRunningTurn"}})
     elif method == "_session/steering":
         out({"id": m["id"], "result": {"outcome": "injected"}})
         if slow: chunk(slow[1], "steered:" + p["prompt"][0]["text"]); end(slow[0]); slow = None

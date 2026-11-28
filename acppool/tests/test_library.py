@@ -255,6 +255,8 @@ class Library(unittest.TestCase):
         with log.open("a") as f:
             f.write('rn", "at": "2026-11-18T10:02:00+00:00", "models": [{"model": "m", "token_count": {"outputTokens": 9}}]}\n')
         self.assertEqual(sessions.turns_since(d, read)[0][0]["models"], {"m": [0, 0, 0, 9]})
+        codex = {"models": [{"model": "c", "token_count": {"inputTokens": 1, "cacheWriteInputTokens": 2, "cachedInputTokens": 3, "outputTokens": 4}}]}
+        self.assertEqual(sessions.tokens(codex), {"c": [1, 2, 3, 4]})
 
     def test_an_npm_adapter_is_found_when_an_agent_starts(self):
         import os

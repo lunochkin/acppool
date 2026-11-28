@@ -388,7 +388,11 @@ class Agent:
             raise RuntimeError(f"{self.name} is {self.state}: send it a prompt instead")
         if not (method := self.config.kinds[self.kind].steer):
             raise RuntimeError(f"{self.name} runs {self.kind}, which takes no message during a turn")
-        r = await self.conn.call(method, {"sessionId": self.session, "prompt": self.config.prompt(text, self.images)}, timeout=60)
+        # a turn that just ended takes no steer: the adapter is told not to start one itself, and the app queues the message
+        r = await self.conn.call(method, {"sessionId": self.session, "prompt": self.config.prompt(text, self.images),
+                                          "_meta": {"steering": {"idleBehavior": "promptRequired"}}}, timeout=60)
+        if r.get("outcome") not in (None, "injected"):
+            raise RuntimeError(f"{self.name} took no message: {r.get('reason') or r.get('outcome')}")
         self.record("steer", text=text, outcome=r.get("outcome"))
         return {"outcome": r.get("outcome")}
 
