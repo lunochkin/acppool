@@ -4,7 +4,7 @@ A worker pool for coding agents, steered by a human. You bring the jobs and the 
 queues their work, holds their questions and permission requests until a person answers, and keeps every turn going
 when your app restarts.
 
-![A Claude worker asks a question, gets an answer, and finishes its turn while the board is closed](docs/demo.gif)
+![A Claude worker asks a question, gets an answer, and finishes its turn while the board is closed](https://raw.githubusercontent.com/lunochkin/acppool/main/docs/demo.gif)
 
 It speaks the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) to the agents, so Claude Code, Codex,
 Goose and any other ACP agent run behind the same API. The library is standard-library Python with no packages to
