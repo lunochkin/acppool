@@ -101,7 +101,8 @@ class App:
 
     def record(self, action: str, worker: str, text: str, item: dict | None = None) -> None:
         """What was done: by the push (skip, assign from the queue, woken, compact, resume, clear) or the human's
-        controls (assign, queue, message, answer, clear, withdraw, reset, end, hold, takeback, permit, ...)."""
+        controls (assign, queue, message, answer, clear, withdraw, reset, end, hold, takeback, drop, permit, ...). The
+        item a queue records carries its place in the queue."""
 
 
 def context(a: dict) -> dict:

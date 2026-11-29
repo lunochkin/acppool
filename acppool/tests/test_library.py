@@ -224,6 +224,55 @@ class Library(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "holds no job"):
             control.takeback(app, w)
 
+    def test_drop_move_interrupt_and_remove_keep_the_pool_whole(self):
+        from acppool import control, pool, push
+
+        class Supervisor:
+            def __init__(self):
+                self.sent, self.state, self.gone = [], {"w": "busy", "v": "idle"}, False
+
+            def call(self, op, **args):
+                if op == "stop" and self.gone:
+                    del self.state[args["name"]]
+                    raise RuntimeError("no agent")
+                self.sent.append((op, args.get("name"), args.get("text", "")))
+                return {}
+
+            def agents(self):
+                return {n: {"state": st} for n, st in self.state.items()}
+
+        sup, store = Supervisor(), pool.MemoryStore()
+        app = push.App(store, sup)
+        given = []
+        app.give_back = lambda worker, job: given.append(job["name"])
+        w, v = (pool.join(store, set(), "/x", names=[n]) for n in ("w", "v"))
+        pool.assign(store, w, "job", "j", "do j")
+        with store.changing() as p:
+            p[w]["job"]["taken"] = "now"
+        pool.ask(store, w, "which way?")
+        pool.queue(store, w, "job", "k")
+        self.assertEqual(control.drop(app, w), "j: dropped from w")
+        m = store.read()[w]
+        self.assertEqual((m["job"], m["question"], given), (None, None, ["j"]))
+        self.assertEqual(sup.sent[-1], ("steer", "w", "Message from the pool: Your job j was dropped. Stop that work and end your turn."))
+        with self.assertRaisesRegex(ValueError, "holds no job"):
+            control.drop(app, w)
+
+        with self.assertRaisesRegex(ValueError, "no worker x to move it to"):
+            control.move(app, w, "k", "x")
+        self.assertEqual([q["name"] for q in store.read()[w]["queue"]], ["k"])  # still where it was
+        self.assertEqual(control.move(app, w, "k", v), f"k: moved from {w} to {v}")
+        self.assertEqual(store.read()[v]["job"]["name"], "k")
+
+        sent = len(sup.sent)
+        control.interrupt(app, v)  # idle: nothing to cancel, held all the same
+        self.assertTrue(store.read()[v]["held"])
+        self.assertNotIn("cancel", [op for op, *_ in sup.sent[sent:]])
+
+        sup.gone = True
+        control.remove(app, v)  # its agent went meanwhile
+        self.assertNotIn(v, store.read())
+
     def test_a_sqlite_store_writes_a_change_whole_or_not_at_all(self):
         from acppool import pool
         d = Path(tempfile.mkdtemp(prefix="acppool-"))

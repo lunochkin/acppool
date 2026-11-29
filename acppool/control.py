@@ -1,4 +1,5 @@
-"""The human's controls over a worker: give it work, talk to it, answer it, clear, reset, hold, take its job back.
+"""The human's controls over a worker: give it work, talk to it, answer it, clear, reset, hold, take its job back
+or drop it.
 Each records what it did through the app and moves the worker on (`push.advance`). A refusal is a ValueError, worded
 for the human, the supervisor's included."""
 
@@ -26,9 +27,13 @@ def _status(app: App, w: dict) -> str:
     return pool.status(w, app.supervisor.agents().get(w["name"]))
 
 
+def _running(app: App, name: str) -> bool:
+    return (app.supervisor.agents().get(name) or {}).get("state") in ("busy", "asking")
+
+
 def _stop_turn(app: App, name: str) -> None:
     """A turn running cancelled, and its end waited for."""
-    if (app.supervisor.agents().get(name) or {}).get("state") in ("busy", "asking"):
+    if _running(app, name):
         supervisor(app, "cancel", name=name)
         for _ in range(60):
             if (app.supervisor.agents().get(name) or {}).get("state") == "idle":
@@ -49,13 +54,16 @@ def give(app: App, name: str, item: dict, why: str = "", said: str = "") -> int:
     if _status(app, w) == "gone":
         raise ValueError(f"{name} is gone; its session ended")
     place = pool.queue(app.store, name, item["kind"], item["name"], **extra)
-    app.record("queue", name, (why + ", " if why else "") + f"{place} in its queue{said}", item)
+    app.record("queue", name, (why + ", " if why else "") + f"{place} in its queue{said}", {**item, "place": place})
     return place
 
 
 def move(app: App, name: str, item: str, to: str) -> str:
     """A queued item, or a job given and not sent yet, to another worker."""
     src = _member(app, name)
+    dst = app.store.read().get(to)
+    if to == name or not dst or _status(app, dst) == "gone":
+        raise ValueError(f"no worker {to} to move it to")
     if src["job"] and src["job"]["name"] == item:
         if src["job"].get("taken"):
             raise ValueError(f"{name} has started {item}; stop it first, then give it")
@@ -66,9 +74,6 @@ def move(app: App, name: str, item: str, to: str) -> str:
         if not found:
             raise ValueError(f"{name} does not hold {item}")
         pool.unqueue(app.store, name, item)
-    dst = app.store.read().get(to)
-    if not dst or _status(app, dst) == "gone":
-        raise ValueError(f"no worker {to} to move it to")
     give(app, to, {k: v for k, v in found.items() if k in ("kind", "name", "note", "mode")}, f"moved from {name}")
     app.record("unqueue", name, f"{item}, moved to {to}")
     push.advance(app, name)  # its job moved away: the next queued item goes to it
@@ -190,10 +195,33 @@ def end(app: App, name: str) -> str:
     return f"{name}: {what} ended"
 
 
+def drop(app: App, name: str) -> str:
+    """Its job taken away now, even mid-turn: the job back to the app (`App.give_back`), a question about it withdrawn,
+    and a turn running told to stop that work; the worker free for its next."""
+    w = app.store.read().get(name)
+    if not w or not w["job"]:
+        raise ValueError(f"{name} holds no job")
+    job = w["job"]
+    app.give_back(name, job)
+    with app.store.changing() as p:
+        m = p[name]
+        m.update(job=None, waiting=None)
+        if m["question"] and m["question"]["answer"] is None:
+            m["question"] = None
+    app.record("drop", name, job["name"], job)
+    if _running(app, name):
+        push.deliver(app, name, f"Your job {job['name']} was dropped. Stop that work and end your turn.")
+    else:
+        push.advance(app, name)
+    return f"{job['name']}: dropped from {name}"
+
+
 def interrupt(app: App, name: str) -> None:
     """Stop the turn now, and hold it: it gets nothing until released."""
+    _member(app, name)
     pool.hold(app.store, name, True)
-    supervisor(app, "cancel", name=name)
+    if _running(app, name):
+        supervisor(app, "cancel", name=name)
     app.record("interrupt", name, "")
 
 
@@ -237,8 +265,13 @@ def permit(app: App, name: str, option: str) -> None:
 
 
 def remove(app: App, name: str) -> None:
+    """The worker out of the pool, its agent stopped; one whose agent is gone already leaves all the same."""
     if name in app.supervisor.agents():
-        supervisor(app, "stop", name=name)
+        try:
+            supervisor(app, "stop", name=name)
+        except ValueError:
+            if name in app.supervisor.agents():
+                raise
     pool.leave(app.store, name)
     app.record("leave", name, "")
 
