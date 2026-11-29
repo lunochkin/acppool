@@ -2,7 +2,7 @@
 // is under way, the workers, how text is drawn, and its own states. Read at each draw, so a board with a global store
 // passes getters.
 import type { ReactNode } from "react";
-import type { Job, Worker } from "./types.js";
+import type { Job, Question, Worker } from "./types.js";
 
 export interface State { word: string; says: string; tone: string }
 
@@ -54,4 +54,9 @@ export function pool(): Required<PoolSetup> {
     give: (worker, item, msg) => current!.act(worker, "give", JSON.stringify(item), msg),
     ...current, rich: current.rich || current.inline || ((t) => t),
   } as Required<PoolSetup>;
+}
+
+
+export function answerQuestion(worker: string, question: Question, text: string, msg: string) {
+  return pool().act(worker, "answer", JSON.stringify({ question_id: question.id || question.at, text }), msg);
 }

@@ -1,6 +1,6 @@
 // The board's side of acppool's components: its state, polled from server.py, and setupPool with its routes, so a
 // component's action (give, answer, permit, ...) reaches acppool.control there.
-import { useEffect, useSyncExternalStore, type ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
 import { setupPool, type Job, type Worker } from "./acppool/index.js";
 
 // a task, and where it stands: open, queued or worked on by a worker now, done by the one it was last given to, or taken back
@@ -11,13 +11,52 @@ export interface State { tasks: Task[]; workers: Worker[] }
 let state: State = { tasks: [], workers: [] };
 const subs = new Set<() => void>();
 const changed = () => subs.forEach((f) => f());
-export async function load() {
-  const r = await fetch("/api/state");
-  if (r.ok) { state = await r.json(); changed(); }
+let inFlight: Promise<void> | undefined;
+let revision = 0;
+let readers = 0;
+let timer: ReturnType<typeof setInterval>;
+
+async function refresh() {
+  let started: number;
+  do {
+    started = revision;
+    try {
+      const r = await fetch("/api/state");
+      if (r.ok) {
+        const next: State = await r.json();
+        if (started === revision) { state = next; changed(); }
+      }
+    } catch (error) {
+      if (started === revision) throw error;
+    }
+  } while (started !== revision);
 }
+
+function poll() {
+  return inFlight ??= refresh().finally(() => { inFlight = undefined; });
+}
+
+// A mutation supersedes an earlier read. Multiple mutations during that read need only one fresh request.
+export function load() {
+  revision++;
+  return poll();
+}
+
+function subscribeBoard(listener: () => void) {
+  subs.add(listener);
+  if (++readers === 1) {
+    const tick = () => { void poll().catch(() => {}); }; // a failed poll is retried on the next tick
+    timer = setInterval(tick, 2000);
+    tick();
+  }
+  return () => {
+    subs.delete(listener);
+    if (--readers === 0) clearInterval(timer);
+  };
+}
+
 export function useBoard(): State {
-  useEffect(() => { void load(); const t = setInterval(load, 2000); return () => clearInterval(t); }, []);
-  return useSyncExternalStore((f) => { subs.add(f); return () => subs.delete(f); }, () => state);
+  return useSyncExternalStore(subscribeBoard, () => state);
 }
 
 export async function post<T = Record<string, unknown>>(path: string, body: unknown): Promise<T & { error?: string }> {

@@ -50,6 +50,10 @@ class App:
         """Whether a job it was sent is over, once its turn ended."""
         return True
 
+    def finish_on_error(self, job: dict, worker: str, error: str) -> bool:
+        """Whether this adapter error completes the job. By default the human can retry or end it."""
+        return False
+
     def run_of(self, job: dict) -> str:
         """The run a job belongs to: jobs of one run share a session, a job of another begins a fresh one."""
         return job["name"]
@@ -115,11 +119,12 @@ def context(a: dict) -> dict:
     return {"used": u["used"], "window": u["size"], "pct": round(100 * u["used"] / u["size"])}
 
 
-def send(app: App, name: str, text: str, job: dict | None = None) -> bool:
+def send(app: App, name: str, text: str, job: dict | None = None, *, session: str | None = None) -> bool:
     """A prompt to an idle agent, naming the job it carries; False when it cannot take one now (busy, starting, or
     no supervisor)."""
     try:
-        app.supervisor.call("prompt", name=name, text=text, **({"job": job} if job else {}))
+        app.supervisor.call("prompt", name=name, text=text, **({"job": job} if job else {}),
+                            **({"session": session} if session else {}))
         return True
     except RuntimeError:
         return False
@@ -206,13 +211,21 @@ def advance(app: App, name: str) -> str:
     or takes up an earlier one the app finds for it. A job not over when its turn ended stays: the human decides.
     Returns what it sent, "" for nothing."""
     with LOCK:
-        w, a = app.store.read().get(name), app.supervisor.agents().get(name)
+        a = app.supervisor.agents().get(name)
+        w = app.store.read().get(name)
         if not w or not a or a.get("state") != "idle" or a.get("permission"):
             return ""
         if w["job"] and w["job"].get("_dispatch"):
             if w.get("held"):
                 return ""
             return _deliver_job(app, name, w["job"]["_dispatch"])
+        job = w["job"]
+        stop = (a.get("turn") or {}).get("stop")
+        if job and job.get("taken") and stop == "error":
+            if not job.get("ended") and not app.finish_on_error(job, name, (a.get("turn") or {}).get("error") or a.get("error") or ""):
+                return ""  # queued messages and wake-ups must not complete the failed job
+            pool.finish(app.store, name)
+            w = app.store.read()[name]
         q = w["question"]
         if q and q["answer"] is None:
             return ""
@@ -222,7 +235,7 @@ def advance(app: App, name: str) -> str:
                 said = f"Your questions{on}, answered in their order:\n{q['answer']}"
             else:
                 said = f'The answer to your question "{q["text"]}": {q["answer"]}'
-            if send(app, name, said):
+            if send(app, name, said, session=a.get("session")):
                 with app.store.changing() as members:
                     current = members.get(name)
                     if current and current["question"] == q:
@@ -256,7 +269,7 @@ def advance(app: App, name: str) -> str:
                 return "woken"
             return ""
         job = w["job"]
-        if job and job.get("taken") and (a.get("turn") or {}).get("stop") == "interrupted":  # never a job's end
+        if job and job.get("taken") and stop == "interrupted" and not job.get("ended"):  # never a job's end
             if (text := app.interrupted(job, name)) and send(app, name, text, {"kind": job["kind"], "name": job["name"],
                                                                           "run": w.get("run") or app.run_of(job)}):
                 app.record("resume", name, "its turn was cut off; carried on", job)
@@ -265,7 +278,7 @@ def advance(app: App, name: str) -> str:
         if not job and not w.get("queue") and not compact_due(app, w):
             return ""
         if job and job.get("taken"):
-            if not app.job_over(job, name):
+            if not job.get("ended") and not app.job_over(job, name):
                 return ""
             pool.finish(app.store, name)
             w = app.store.read()[name]

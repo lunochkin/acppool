@@ -6,7 +6,7 @@ its brief is its text.
 
     join <kind> <folder> [name]  a worker running claude or fake, in that folder
     give <worker> <text>     a job; queued when the worker is busy
-    answer <worker> <text>   the answer to its question
+    answer <worker> <question-number> <text>   the answer to its question
     allow <worker> <option>  the answer to a permission it asks
     say <worker> <text>      a message, steered into its turn when it runs
     who                      the workers and what each does
@@ -36,6 +36,7 @@ class Supervisor:
 STORE, SUP = pool.SqliteStore(DB), Supervisor()
 APP = push.App(STORE, SUP)
 OUT = threading.Lock()
+QUESTIONS: dict[str, tuple[int, str]] = {}  # the question number printed in this terminal and its durable ID
 
 
 def show(line: str) -> None:
@@ -79,6 +80,12 @@ def watch() -> None:
             seen.add(n["key"])
             if n["kind"] != "turn":
                 opts = "  [" + " | ".join(f"{i}) {label}" for i, label in n["options"]) + "]" if n["options"] else ""
+                if n["kind"] == "ask":
+                    q = n["worker"]["question"]
+                    name = n["worker"]["name"]
+                    number = QUESTIONS.get(name, (0, ""))[0] + 1
+                    QUESTIONS[name] = number, q.get("id") or q["at"]
+                    opts += f"  (answer {name} {number} <text>)"
                 show(f"{n['worker']['name']} {'asks' if n['kind'] == 'ask' else 'wants'}: {n['text']}{opts}")
         time.sleep(0.3)
 
@@ -95,8 +102,14 @@ def command(line: str) -> None:
     elif verb == "give":
         place = control.give(APP, name, {"kind": "job", "name": text})
         show(f"{name} {'took it' if not place else f'queued it, {place} in line'}")
-    elif verb in ("answer", "allow", "say"):
-        {"answer": control.answer, "allow": control.permit, "say": control.say}[verb](APP, name, text)
+    elif verb == "answer":
+        selected, _, reply = text.partition(" ")
+        number, question_id = QUESTIONS.get(name, (0, ""))
+        if selected != str(number) or not question_id:
+            raise ValueError("use the number printed beside the current question")
+        control.answer(APP, name, reply, question_id)
+    elif verb in ("allow", "say"):
+        {"allow": control.permit, "say": control.say}[verb](APP, name, text)
     elif verb == "who":
         for w in pool.workers(STORE, SUP.agents()):
             show(f"{w['name']}: {w['status']}" + (f", on {w['job']['name'][:50]}" if w["job"] else ""))

@@ -28,7 +28,7 @@ Type "give ada Write hello.py that greets me. Use the ask tool to ask me which l
 Wait+Screen /ada asks/
 Wait+Screen /ada ends its turn/
 Sleep 2s
-Type "answer ada French" Enter
+Type "answer ada 1 French" Enter
 Wait+Screen /ada > Bash/
 Sleep 1s
 Ctrl+D

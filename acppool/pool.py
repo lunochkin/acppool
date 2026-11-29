@@ -211,11 +211,13 @@ def run_over(w: dict) -> bool:
     return bool(r) and born(r["pid"]) != r["born"]
 
 
-def answer(store: Store, name: str, text: str) -> None:
+def answer(store: Store, name: str, text: str, question_id: str) -> None:
     with store.changing() as pool:
         w = member(pool, name)
         if not w["question"] or w["question"]["answer"] is not None:
             raise ValueError(f"{name} has no question waiting")
+        if not question_id or question_id != (w["question"].get("id") or w["question"]["at"]):
+            raise ValueError(f"{name} is asking a different question")
         w["question"]["answer"] = text
 
 
@@ -331,10 +333,14 @@ def select(queue: list[dict], judge) -> tuple[dict | None, list[dict], list[dict
     return chosen, dropped, kept
 
 
+def inbox_message(text: str) -> dict:
+    return {"id": uuid.uuid4().hex, "text": text, "at": now()}
+
+
 def message(store: Store, name: str, text: str) -> None:
     """A message kept until it can be delivered (`push.deliver` sends it at once when it can)."""
     with store.changing() as pool:
-        member(pool, name)["inbox"].append({"id": uuid.uuid4().hex, "text": text, "at": now()})
+        member(pool, name)["inbox"].append(inbox_message(text))
 
 
 def replied(w: dict, a: dict) -> bool:
@@ -357,6 +363,8 @@ def status(w: dict, a: dict | None) -> str:
         return "starting"
     if a.get("permission"):
         return "approve"
+    if state == "idle" and w["job"] and w["job"].get("taken") and (a.get("turn") or {}).get("stop") == "error":
+        return "stopped"
     if w["question"]:
         return "asking" if w["question"]["answer"] is None else "answered"
     if state == "busy":

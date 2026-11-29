@@ -130,11 +130,11 @@ def unqueue(app: App, name: str, item: str) -> None:
     app.record("unqueue", name, item + (f" and the {len(gone) - 1} after it" if len(gone) > 1 else ""))
 
 
-def answer(app: App, name: str, text: str) -> None:
+def answer(app: App, name: str, text: str, question_id: str) -> None:
     text = text.strip()
     if not text:
         raise ValueError("nothing to say")
-    pool.answer(app.store, name, text)
+    pool.answer(app.store, name, text, question_id)
     app.record("answer", name, text)
     push.advance(app, name)
 
@@ -154,6 +154,19 @@ def carry_on(app: App, name: str, text: str = "") -> None:
     r, job = w.get("waiting"), w.get("job") or {}
     text = text.strip() or (f"Check on your run now: {r['what']}. If it still runs, call `wait` again and end your turn." if r
                             else "Go ahead with your job." if job.get("await") else "Carry on with your job.")
+    live = app.supervisor.agents().get(name) or {}
+    if job.get("taken") and live.get("state") == "idle" and (live.get("turn") or {}).get("stop") == "error":
+        with app.store.changing() as members:
+            current = pool.member(members, name)
+            if current["job"] != job:
+                raise ValueError(f"{name}'s job changed before retry")
+            current["job"].pop("taken")
+            current["job"]["await"] = True
+            current.update(question=None, waiting=None)
+            current["inbox"].append(pool.inbox_message(text))
+        app.record("message", name, text)
+        push.advance(app, name)
+        return
     if r:
         pool.mark(app.store, name, "waiting", None)
     push.deliver(app, name, text)
@@ -178,19 +191,26 @@ def clear(app: App, name: str) -> None:
     human's next message, which it is sent with, to carry on from where it stands."""
     w = _member(app, name)
     _stop_turn(app, name)
-    supervisor(app, "reset", name=name, why="clear", run=w.get("run") or "")
+    withdrawn = None
+
+    def withdraw():
+        nonlocal withdrawn
+        with app.store.changing() as members:
+            current = pool.member(members, name)
+            withdrawn, current["question"] = current["question"], None
+
+    supervisor(app, "reset", name=name, why="clear", run=w.get("run") or "", before_reset=withdraw)
     app.record("clear", name, "")
-    if w["question"] and w["question"]["answer"] is None:  # asked in the session just cleared: nobody there to read an answer
-        pool.mark(app.store, name, "question", None)
+    with app.store.changing() as members:
+        current = pool.member(members, name)
+        job = current["job"]
+        if job and (job.get("taken") or job.get("_dispatch")):
+            job.pop("taken", None)
+            job.pop("_dispatch", None)
+            job["await"] = True
+            job["brief"] = app.cleared(job) + job["brief"]
+    if withdrawn:
         app.record("withdraw", name, "it went with the cleared session")
-    if w["job"] and (w["job"].get("taken") or w["job"].get("_dispatch")):
-        # as Claude Code's /clear: nothing is sent; the job goes with the human's next message (its run is the same, so
-        # nothing clears it again)
-        with app.store.changing() as p:
-            p[name]["job"].pop("taken", None)
-            p[name]["job"].pop("_dispatch", None)
-            p[name]["job"]["await"] = True
-            p[name]["job"]["brief"] = app.cleared(p[name]["job"]) + p[name]["job"]["brief"]
     push.advance(app, name)
 
 
@@ -210,6 +230,7 @@ def reset(app: App, name: str) -> str:
         if current["job"] != job:
             raise ValueError(f"{name}'s job changed before reset")
         undone = app.undo(name, current)
+        pool.mark(app.store, name, "question", None)
 
     supervisor(app, "reset", name=name, why="reset", before_reset=undo)
     if undone is None:
@@ -220,8 +241,7 @@ def reset(app: App, name: str) -> str:
         m = p[name]
         m.update(job=None, queue=[], waiting=None)
         m.pop("run", None)
-        if m["question"] and m["question"]["answer"] is None:
-            m["question"] = None
+        m["question"] = None
     app.record("reset", name, f"{job['name']} back to {app.home}" + (f", its queue emptied ({', '.join(queued)})" if queued else "") + logged)
     push.advance(app, name)
     return f"{name}: reset, {job['name']} back to {app.home}" + said
@@ -253,8 +273,7 @@ def drop(app: App, name: str) -> str:
     with app.store.changing() as p:
         m = p[name]
         m.update(job=None, waiting=None)
-        if m["question"] and m["question"]["answer"] is None:
-            m["question"] = None
+        m["question"] = None
     app.record("drop", name, job["name"], job)
     if _running(app, name):
         push.deliver(app, name, f"Your job {job['name']} was dropped. Stop that work and end your turn.")
@@ -285,15 +304,27 @@ def takeback(app: App, name: str) -> str:
     w = app.store.read().get(name)
     if not w or not w["job"]:
         raise ValueError(f"{name} holds no job")
-    if _status(app, w) in ("working", "reading", "approve", "starting"):
+    live = app.supervisor.agents().get(name) or {}
+    if live.get("state") in ("busy", "asking", "starting", "switching", "crashed") or live.get("permission"):
         raise ValueError(f"{name} is mid-turn; stop it first, then take its job back")
     job = w["job"]
-    app.give_back(name, job)
-    pool.mark(app.store, name, "waiting", None)
-    if job.get("taken"):
-        pool.finish(app.store, name)
-    else:
-        pool.drop_job(app.store, name)
+    if job.get("_dispatch") and live.get("state") == "idle":
+        raise ValueError(f"{name} is dispatching its job; wait for acknowledgment before takeback")
+
+    def release_job():
+        if _member(app, name)["job"] != job:
+            raise ValueError(f"{name}'s job changed before takeback")
+        app.give_back(name, job)
+        with app.store.changing() as members:
+            current = pool.member(members, name)
+            if current["job"] != job:
+                raise ValueError(f"{name}'s job changed before takeback")
+            current.update(job=None, waiting=None, question=None)
+
+    if live.get("state") == "idle":
+        supervisor(app, "reserve", name=name, while_idle=release_job)
+    else:  # gone or failed: there is no running adapter to reserve
+        release_job()
     app.record("takeback", name, "back to open, held by nobody", job)
     push.advance(app, name)
     return f"{job['name']}: taken back from {name}"

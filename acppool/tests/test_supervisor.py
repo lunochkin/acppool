@@ -53,6 +53,39 @@ class Supervising(SupervisorCase):
         self.state("idle")
         self.assertEqual(self.log()[-1]["stop"], "cancelled")
 
+    def test_failed_busy_write_leaves_dispatch_retryable(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        async def run():
+            sup = supervisor.Supervisor(self.config)
+            agent = supervisor.Agent(sup, "write-test", "fake", self.dir.name)
+            agent.state = "idle"
+            agent.turn = AsyncMock()
+            with patch.object(sup, "save", side_effect=OSError("write failed")):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    await agent.prompt("work", dispatch="id")
+            self.assertEqual(agent.state, "idle")
+            self.assertEqual(agent.accepted_dispatches(), set())
+            self.assertEqual(self.events_of("write-test"), [])
+            with patch.object(sup, "save"):
+                await agent.prompt("work", dispatch="id")
+                await agent.prompt("work", dispatch="id")
+                await asyncio.sleep(0)
+            agent.turn.assert_awaited_once_with("work")
+        asyncio.run(run())
+
+    def test_recovery_between_busy_write_and_prompt_log_is_interrupted(self):
+        self.halt()
+        known = json.loads(self.config.agents.read_text())
+        known["w"].update(state="busy", turn={"began": supervisor.now(), "stop": None, "dispatch": "pending"})
+        self.config.agents.write_text(json.dumps(known))
+        self.serve()
+        self.state("idle")
+        self.call("prompt", name="w", text="work", dispatch="pending")
+        self.assertEqual(self.live()["w"]["turn"]["stop"], "interrupted")
+        self.assertFalse(any(e["kind"] == "prompt" for e in self.log()))
+
     def test_dispatch_retry_after_supervisor_restart_is_acknowledged_once(self):
         self.call("prompt", name="w", text="first", dispatch="one")
         self.state("idle")
@@ -74,6 +107,8 @@ class Supervising(SupervisorCase):
             check_reserved()
             raise ValueError("undo failed")
         old = self.live()["w"]["session"]
+        self.call("reserve", name="w", while_idle=check_reserved)
+        self.assertEqual(old, self.live()["w"]["session"])
         with self.assertRaisesRegex(ValueError, "undo failed"):
             self.call("reset", name="w", before_reset=refuse)
         self.state("idle")

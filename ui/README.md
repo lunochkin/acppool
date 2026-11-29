@@ -41,6 +41,8 @@ setupPool({
 });
 ```
 
+The `answer` action carries a JSON string with `question_id` and `text`. Pass both to `control.answer` so a stale form cannot answer a replacement question.
+
 `give` (how a piece of work goes to a worker, `act(worker, "give", item)` by default), `upload` and `accept` (a
 file attached to a message, and the line the message carries for it), `inline`, `rich`,
 `jobTitle`, `hue`, `autoCompact`, `states` (your own states, or the pool's in your words) and `useHighlight` (a

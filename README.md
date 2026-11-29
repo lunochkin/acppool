@@ -96,6 +96,8 @@ your page ──your routes──▶ your app ──socket + files──▶ supe
 - **`push`** decides what an idle worker gets next: an answer, a message, the end of a run it waits on, a compaction
   when its context is full, or its next job. Your `App` subclass says what a job is.
 - **`control`** has your controls: give, move, say, answer, permit, clear, reset, hold, drop, take back, end.
+  Adapter errors keep a job open for retry or explicit completion. Override `App.finish_on_error` to accept specific failures.
+  For `control.answer(app, worker, text, question_id)`, pass the ID from the displayed question (its `at` timestamp for older records).
   For `control.permit(app, worker, option)`, pass the option ID from the permission shown to the person. Each request has its own IDs, even when adapters reuse the same choices.
 - **`needs`** lists what waits on you (a question, a permission, a reply), each with a key to notify it once.
 - **`mcp`** is the agents' MCP server with the pool's own tools: `ask` you, and `wait` on a background run. Your

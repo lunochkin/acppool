@@ -62,7 +62,7 @@ export function PermissionAsk({ w }: { w: Worker }) {
 export function Stopped({ w }: { w: Worker }) {
   const p = pool(), going = usePending(w.name, "continue"), giving = usePending(w.name, "takeback"), busy = going || giving, job = w.job?.name || "its job";
   if (w.status !== "stopped") return null;
-  return <Callout tone="queued" className="grid gap-1.5 px-3 py-2 text-xs"><span className="text-foreground/80">Its turn ended with its task still open: it waits for you.</span>
+  return <Callout tone="queued" className="grid gap-1.5 px-3 py-2 text-xs"><span className="text-foreground/80">{w.live?.turn?.error || "Its turn ended with its task still open: it waits for you."}</span>
     <span className="flex flex-wrap gap-1.5"><SmallButton disabled={busy} onClick={(e) => { e.stopPropagation(); void p.act(w.name, "continue", "", `${w.name} carries on`); }}>Continue</SmallButton>
       <SmallButton variant="outline" disabled={busy} title={`${job} goes back to open, held by nobody, for you to give later; ${w.name} is free for its next job`}
         onClick={(e) => { e.stopPropagation(); void p.act(w.name, "takeback", "", `${job} taken back from ${w.name}`); }}>Take the job back</SmallButton></span></Callout>;

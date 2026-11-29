@@ -428,6 +428,73 @@ class Library(unittest.TestCase):
         self.assertTrue(first.kwargs["dispatch"])
         self.assertEqual(store.read()[w]["label"], "saved")
 
+    def test_errored_turn_keeps_job_until_explicit_end(self):
+        from unittest.mock import Mock
+        from acppool import control, pool, push
+        store, sup = pool.MemoryStore(), Mock()
+        app = push.App(store, sup)
+        w = pool.join(store, set(), "/tmp", names=["w"])
+        pool.assign(store, w, "work", "first", "first", taken="now")
+        pool.queue(store, w, "work", "next")
+        sup.agents.return_value = {w: {"state": "idle", "turn": {"stop": "error", "error": "adapter failed"}}}
+        self.assertEqual(push.advance(app, w), "")
+        self.assertEqual(store.read()[w]["job"]["name"], "first")
+        sup.call.assert_not_called()
+        pool.message(store, w, "additional instructions")
+        self.assertEqual(push.advance(app, w), "")
+        sup.call.assert_not_called()
+        control.carry_on(app, w, "please retry")
+        self.assertEqual(sup.call.call_args.kwargs["job"]["name"], "first")
+        self.assertIn("additional instructions", sup.call.call_args.kwargs["text"])
+        self.assertIn("please retry", sup.call.call_args.kwargs["text"])
+        control.end(app, w)
+        self.assertEqual(store.read()[w]["job"]["name"], "next")
+
+    def test_takeback_checks_execution_state_and_withdraws_an_old_question(self):
+        from unittest.mock import Mock
+        from acppool import control, pool, push
+        store, sup = pool.MemoryStore(), Mock()
+        app = push.App(store, sup)
+        w = pool.join(store, set(), "/tmp", names=["w"])
+        pool.assign(store, w, "work", "first", "first", taken="now")
+        pool.ask(store, w, "Proceed?")
+        pool.mark(store, w, "waiting", {"pid": 123})
+        pool.queue(store, w, "work", "next")
+        sup.agents.return_value = {w: {"state": "busy"}}
+        with self.assertRaisesRegex(ValueError, "mid-turn"):
+            control.takeback(app, w)
+        self.assertEqual(store.read()[w]["job"]["name"], "first")
+        sup.agents.return_value = {w: {"state": "idle"}}
+        sup.call.side_effect = lambda op, **args: args["while_idle"]() if op == "reserve" else {}
+        control.takeback(app, w)
+        worker = store.read()[w]
+        self.assertEqual((worker["job"]["name"], worker["question"], worker["waiting"]), ("next", None, None))
+
+    def test_stale_answers_and_buffered_answers_after_session_controls(self):
+        from unittest.mock import Mock
+        from acppool import control, pool, push
+        for op in (control.clear, control.reset, control.drop):
+            with self.subTest(op=op.__name__):
+                store, sup = pool.MemoryStore(), Mock()
+                app = push.App(store, sup)
+                w = pool.join(store, set(), "/tmp", names=["w"])
+                pool.assign(store, w, "work", "first", "first", taken="now")
+                sup.agents.return_value = {w: {"state": "idle"}}
+                def call(op, **args):
+                    self.assertNotEqual(op, "prompt")
+                    if "before_reset" in args:
+                        args["before_reset"]()
+                    return {}
+                sup.call.side_effect = call
+                pool.ask(store, w, "Which?")
+                old = store.read()[w]["question"]["id"]
+                pool.ask(store, w, "Which?")
+                with self.assertRaisesRegex(ValueError, "different question"):
+                    control.answer(app, w, "old answer", old)
+                pool.answer(store, w, "new answer", store.read()[w]["question"]["id"])
+                op(app, w)
+                self.assertIsNone(store.read()[w]["question"])
+
     def test_answer_delivery_preserves_a_followup_question(self):
         from unittest.mock import Mock
         from acppool import pool, push
@@ -435,7 +502,7 @@ class Library(unittest.TestCase):
         name = pool.join(store, set(), "/tmp", names=["w"])
         pool.ask(store, name, "Continue?")
         first = store.read()[name]["question"]["id"]
-        pool.answer(store, name, "yes")
+        pool.answer(store, name, "yes", first)
         sup.agents.return_value = {name: {"state": "idle"}}
         sup.call.side_effect = lambda *args, **kwargs: pool.ask(store, name, "Continue?")
         self.assertEqual(push.advance(push.App(store, sup), name), "answer")

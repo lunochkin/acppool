@@ -10,7 +10,7 @@ import {
 } from "@assistant-ui/react";
 import { Paperclip, Square } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { pool, type PoolSetup } from "./setup.js";
+import { answerQuestion, pool, type PoolSetup } from "./setup.js";
 import { questionParts } from "./text.js";
 import { OneStep } from "./steps.js";
 import { Clock } from "./kit.js";
@@ -190,7 +190,7 @@ function Thread({ name, w, blocks, cwd, renderEvent, renderJob, mine = yours, ke
   const [plain, setPlain] = useState(false), [sending, setSending] = useState<string | null>(null);
   const deliver = async (text: string, how?: (t: string) => Promise<boolean>) => {
     setSending(text);
-    try { return await (how ? how(text) : p.act(name, asking && !plain ? "answer" : "message", text, asking && !plain ? `Answered ${name}` : `Sent to ${name}`)); }
+    try { return await (how ? how(text) : asking && !plain ? answerQuestion(name, w!.question!, text, `Answered ${name}`) : p.act(name, "message", text, `Sent to ${name}`)); }
     finally { setSending(null); }
   };
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({

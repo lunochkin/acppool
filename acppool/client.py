@@ -9,16 +9,21 @@ from typing import Callable
 
 from acppool.sessions import unwrapped
 
-OPS = {"status", "start", "prompt", "steer", "cancel", "answer", "reset", "resume", "chrome", "stop"}
+OPS = {"status", "start", "prompt", "steer", "cancel", "answer", "reset", "reserve", "resume", "chrome", "stop"}
 
 
-def call(path: Path, op: str, timeout: float = 180, *, before_reset: Callable[[], None] | None = None, **args) -> dict:
+def call(path: Path, op: str, timeout: float = 180, *, before_reset: Callable[[], None] | None = None,
+         while_idle: Callable[[], None] | None = None, **args) -> dict:
     """One command to the supervisor. For reset, before_reset runs locally while the idle agent is reserved.
-    Returning commits the session switch. Raising closes the connection and releases the worker."""
+    Returning commits the session switch. reserve runs while_idle under the same reservation without switching.
+    Raising closes the connection and releases the worker."""
     if op not in OPS:
         raise ValueError(f"unknown op {op}")
     if before_reset is not None and op != "reset":
         raise ValueError("before_reset requires reset")
+    if (op == "reserve") != (while_idle is not None):
+        raise ValueError("reserve requires a while_idle callback")
+    callback = while_idle or before_reset
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
@@ -29,8 +34,8 @@ def call(path: Path, op: str, timeout: float = 180, *, before_reset: Callable[[]
         f.write((json.dumps({"op": "reserved_reset" if before_reset is not None else op, **args}) + "\n").encode())
         f.flush()
         line = f.readline()
-        if before_reset is not None and line and json.loads(line).get("reserved"):
-            before_reset()  # an exception closes this connection and releases the reservation
+        if callback is not None and line and json.loads(line).get("reserved"):
+            callback()  # an exception closes this connection and releases the reservation
             f.write(b'{"commit":true}\n')
             f.flush()
             line = f.readline()

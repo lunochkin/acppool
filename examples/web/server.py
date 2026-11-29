@@ -8,13 +8,16 @@ workers' timelines and their actions (acppool.control), on http://localhost:8791
 The supervisor is examples/agentd.py, started here when none answers; it outlives the board, and so do the turns.
 """
 
+import contextlib
 import datetime
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -48,16 +51,30 @@ def now() -> str:
     return datetime.datetime.now().isoformat(timespec="seconds")
 
 
+@contextlib.contextmanager
+def task_connection():
+    STATE.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(DB, timeout=30)) as db, db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone():
+            db.execute("BEGIN IMMEDIATE")
+            # A concurrent board may have finished the migration while we waited.
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone():
+                db.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, notes TEXT, at TEXT)")
+                rows = json.loads(TASKS.read_text()) if TASKS.exists() else []
+                seen = set()
+                for row in rows:
+                    task_id = row["id"] if row["id"] not in seen else uuid.uuid4().hex
+                    seen.add(task_id)
+                    db.execute("INSERT INTO tasks VALUES (?, ?, ?, ?)",
+                               (task_id, row["title"], row.get("notes", ""), row["at"]))
+            db.commit()
+        db.row_factory = sqlite3.Row
+        yield db
+
+
 def tasks() -> list[dict]:
-    try:
-        return json.loads(TASKS.read_text())
-    except (OSError, ValueError):
-        return []
-
-
-def save_tasks(ts: list[dict]) -> None:
-    STATE.mkdir(exist_ok=True)
-    TASKS.write_text(json.dumps(ts, indent=1))
+    with task_connection() as db:
+        return [dict(row) for row in db.execute("SELECT * FROM tasks ORDER BY rowid")]
 
 
 def activity(by: str = "", since: str = "") -> list[dict]:
@@ -137,11 +154,18 @@ def join(kind: str, folder: str) -> dict:
     return {"name": name}
 
 
+def answer(worker: str, arg: str) -> None:
+    reply = json.loads(arg)
+    if not isinstance(reply, dict) or not all(isinstance(reply.get(k), str) for k in ("text", "question_id")):
+        raise ValueError("send the displayed question ID and its answer")
+    control.answer(APP, worker, reply["text"], reply["question_id"])
+
+
 # each action on a worker, as acppool.control does it; arg is the page's one string
 ACTS = {
     "give": lambda w, arg: {"place": control.give(APP, w, {"kind": "task", **json.loads(arg)})},
     "message": lambda w, arg: control.say(APP, w, arg),
-    "answer": lambda w, arg: control.answer(APP, w, arg),
+    "answer": answer,
     "permit": lambda w, arg: control.permit(APP, w, arg),
     "continue": lambda w, arg: control.carry_on(APP, w, arg),
     "takeback": lambda w, arg: control.takeback(APP, w),
@@ -155,15 +179,18 @@ ACTS = {
 
 
 def task_act(body: dict) -> dict:
-    ts = tasks()
-    if body["action"] == "add":
-        t = {"id": f"t{int(time.time() * 1000) % 10**9}", "title": body["title"].strip(), "notes": body.get("notes", "").strip(), "at": now()}
-        if not t["title"]:
-            raise ValueError("a task needs a title")
-        save_tasks(ts + [t])
-        return t
-    save_tasks([t for t in ts if t["id"] != body["id"]])
-    return {}
+    with task_connection() as db:
+        if body["action"] == "add":
+            t = {"id": uuid.uuid4().hex, "title": body["title"].strip(), "notes": body.get("notes", "").strip(), "at": now()}
+            if not t["title"]:
+                raise ValueError("a task needs a title")
+            db.execute("INSERT INTO tasks VALUES (:id, :title, :notes, :at)", t)
+            return t
+        if body["action"] != "delete":
+            raise ValueError("unknown task action")
+        db.execute("DELETE FROM tasks WHERE id = ?", (body["id"],))
+        return {}
+
 
 
 class Handler(BaseHTTPRequestHandler):

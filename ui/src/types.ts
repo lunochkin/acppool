@@ -11,7 +11,7 @@ export interface Permission { call?: string | null; tool: string | null; options
 // the agent as its supervisor keeps it: null once it is not running
 export interface Live {
   agent: string; cwd: string; session: string | null; state: "starting" | "idle" | "busy" | "asking" | "crashed" | "failed" | string;
-  since: string; error: string | null; usage?: { used?: number; size?: number; cost?: { amount: number; currency: string } }; permission: Permission | null;
+  turn?: { stop?: string | null; error?: string }; since: string; error: string | null; usage?: { used?: number; size?: number; cost?: { amount: number; currency: string } }; permission: Permission | null;
 }
 export interface Worker {
   name: string; cwd: string; agent: string; status: string; live: Live | null;

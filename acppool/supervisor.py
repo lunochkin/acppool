@@ -8,6 +8,7 @@ the agents' file names. The app runs it with its `Config`: `main(config)`.
 """
 
 import asyncio
+from contextlib import contextmanager
 import datetime
 import json
 import os
@@ -393,22 +394,39 @@ class Agent:
                             event = json.loads(line)
                         except ValueError:
                             continue
-                        if event.get("kind") == "prompt" and event.get("dispatch"):
+                        if event.get("kind") in ("prompt", "interrupted") and event.get("dispatch"):
                             accepted.add(event["dispatch"])
             self.dispatches = accepted
         return self.dispatches
 
     async def prompt(self, text: str, job: dict | None = None, dispatch: str | None = None) -> dict:
         """A turn; a job's prompt names the job, so a session's log says which work it did."""
-        if dispatch and dispatch in self.accepted_dispatches():
+        if dispatch and (dispatch == self.last.get("dispatch") or dispatch in self.accepted_dispatches()):
             return {}
         if self.state != "idle":
             raise RuntimeError(f"{self.name} is {self.state}: steer it, or wait for its turn to end")
-        self.record("prompt", text=text, **({"job": job} if job else {}), **({"dispatch": dispatch} if dispatch else {}))
+        # A crash may have saved the receipt before the prompt reached the log.
+        # Archive that interrupted receipt before replacing the durable turn.
+        previous_id = self.last.get("dispatch")
+        if previous_id and previous_id not in self.accepted_dispatches():
+            self.record("interrupted", dispatch=previous_id)
+            self.accepted_dispatches().add(previous_id)
+        previous = self.state, self.since, self.error, self.last
+        receipt = {"dispatch": dispatch} if dispatch else {}
+        self.last = {"began": now(), "stop": None, **receipt}
+        try:
+            self.set("busy")  # atomic agents.json write: receipt and execution state become durable together
+        except Exception:
+            self.state, self.since, self.error, self.last = previous
+            raise
+        try:
+            self.record("prompt", text=text, **({"job": job} if job else {}), **receipt)
+        except Exception:
+            self.last["stop"] = "interrupted"
+            self.set("idle")
+            raise
         if dispatch:
             self.accepted_dispatches().add(dispatch)
-        self.last = {"began": now(), "stop": None}
-        self.set("busy")
         spawn(self.turn(text))
         return {}
 
@@ -422,7 +440,7 @@ class Agent:
             self.flush()
             self.permissions.clear()
             self.record("turn", stop="error", error=str(e))
-            self.last["stop"] = "error"
+            self.last.update(stop="error", error=str(e))
             self.set("idle", str(e))
             return
         self.flush()
@@ -476,14 +494,23 @@ class Agent:
             self.set("asking" if self.permissions else "busy")
         return {}
 
-    async def reset(self, why: str = "clear", run: str = "", before_reset=None) -> dict:
-        """Reserve the idle worker through undo, session creation and release of the old session."""
+    @contextmanager
+    def reserve_idle(self):
         if self.state != "idle":
             raise RuntimeError(f"{self.name} is {self.state}: cancel its turn first")
         self.switching = True
-        self.set("switching")
-        old = self.session
         try:
+            self.set("switching")
+            yield
+        finally:
+            self.switching = False
+            if self.state == "switching":
+                self.set("idle")
+
+    async def reset(self, why: str = "clear", run: str = "", before_reset=None) -> dict:
+        """Reserve the idle worker through undo, session creation and release of the old session."""
+        with self.reserve_idle():
+            old = self.session
             if before_reset:
                 await before_reset()
                 if self.state != "switching":
@@ -494,10 +521,6 @@ class Agent:
             self.began(why, previous=old, run=run)
             self.usage, self.spent = {}, 0.0
             return {"session": session}
-        finally:
-            self.switching = False
-            if self.state == "switching":
-                self.set("idle")
 
     async def resume(self, session: str, run: str = "") -> dict:
         if self.state != "idle":
@@ -610,7 +633,7 @@ class Supervisor:
             agent.set("failed", str(e))
             await agent.stop()
 
-    async def handle(self, req: dict, before_reset=None) -> dict:
+    async def handle(self, req: dict, on_reserved=None) -> dict:
         op, name = req.get("op"), req.get("name")
         if op == "status":
             return {"agents": {n: a.public() for n, a in self.agents.items()}}
@@ -643,6 +666,8 @@ class Supervisor:
         if agent.state in ("starting", "crashed", "failed"):
             raise RuntimeError(f"{name} is {agent.state}" + (f": {agent.error}" if agent.error else ""))
         if op == "prompt":
+            if req.get("session") and req["session"] != agent.session:
+                raise RuntimeError("the prompt belongs to an earlier session")
             return await agent.prompt(req["text"], req.get("job"), req.get("dispatch"))
         if op == "steer":
             return await agent.steer(req["text"])
@@ -650,8 +675,12 @@ class Supervisor:
             return await agent.cancel()
         if op == "answer":
             return await agent.answer(req["option"])
-        if op == "reset" or (op == "reserved_reset" and before_reset):
-            return await agent.reset(req.get("why") or "clear", req.get("run") or "", before_reset)
+        if op == "reserve" and on_reserved:
+            with agent.reserve_idle():
+                await on_reserved()
+            return {}
+        if op == "reset" or (op == "reserved_reset" and on_reserved):
+            return await agent.reset(req.get("why") or "clear", req.get("run") or "", on_reserved)
         if op == "resume":
             if any(req["session"] in (a.session, a.target_session) for n, a in self.agents.items() if n != name):
                 raise RuntimeError(f"{req['session']} is another agent's session now")
@@ -661,7 +690,7 @@ class Supervisor:
         raise RuntimeError(f"unknown op {op}")
 
     async def client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        async def wait_for_undo():
+        async def wait_for_commit():
             writer.write(b'{"reserved":true}\n')
             await writer.drain()
             line = await reader.readline()
@@ -672,7 +701,7 @@ class Supervisor:
             while line := await reader.readline():
                 try:
                     req = json.loads(line)
-                    reply = {"ok": True, **await self.handle(req, wait_for_undo if req.get("op") == "reserved_reset" else None)}
+                    reply = {"ok": True, **await self.handle(req, wait_for_commit if req.get("op") in ("reserve", "reserved_reset") else None)}
                 except Exception as e:
                     reply = {"ok": False, "error": str(e) or type(e).__name__}
                 writer.write((json.dumps(reply) + "\n").encode())
