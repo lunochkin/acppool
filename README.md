@@ -91,12 +91,17 @@ your page ──your routes──▶ your app ──socket + files──▶ supe
 - **`supervisor`** runs as its own process and owns one adapter process per agent. It starts, prompts, steers,
   cancels and resumes sessions, holds permission requests, and writes every event to `sessions/<name>.jsonl`. Your
   app commands it over a Unix socket (`client`) and reads its state from files, so a reader never waits on it.
+  Its socket, its files and its logs are readable by its user alone.
 - **`pool`** is your record of the workers: each one's job, queue, question and messages not yet delivered, kept in
-  a `Store` (SQLite, a JSON file, memory, or your own database).
+  a `Store` (SQLite, a JSON file, memory, or your own database). Its records are stamped in local time with the
+  offset (`pool.stamp`); to compare one with your own events in local time, read it with `sessions.local`.
 - **`push`** decides what an idle worker gets next: an answer, a message, the end of a run it waits on, a compaction
-  when its context is full, or its next job. Your `App` subclass says what a job is.
+  when its context is full, or its next job. Your `App` subclass says what a job is. Each of these is sent with an ID
+  the supervisor takes once, so one sent again after a crash is not run twice; and a worker whose agent is slow to
+  answer holds only itself (`with push.LOCK:` holds them all, for an app that must know no job starts meanwhile).
 - **`control`** has your controls: give, move, say, answer, permit, clear, reset, hold, drop, take back, end.
   Adapter errors keep a job open for retry or explicit completion. Override `App.finish_on_error` to accept specific failures.
+  A turn you cancel keeps its job open too: carry it on, take it back or end it.
   For `control.answer(app, worker, text, question_id)`, pass the ID from the displayed question (its `at` timestamp for older records).
   For `control.permit(app, worker, option)`, pass the option ID from the permission shown to the person. Each request has its own IDs, even when adapters reuse the same choices.
 - **`needs`** lists what waits on you (a question, a permission, a reply), each with a key to notify it once.
@@ -153,8 +158,8 @@ setupPool({
 <WorkerThread name={w.name} w={w} blocks={blocks} renderEvent={myEventCard} footer={<NeedsYou w={w} />} />
 ```
 
-[`examples/web`](examples/web) is a complete board on both halves: a server of about 230 lines on the standard
-library, and a page of about 160 more.
+[`examples/web`](examples/web) is a complete board on both halves: a server of about 280 lines on the standard
+library, and a page of about 300 more.
 
 ## Agents
 
@@ -165,7 +170,8 @@ library, and a page of about 160 more.
 | any ACP agent | its own, e.g. `goose acp` | if it offers it | resumed, or loaded | `Kind(command=..., options=...)` |
 
 A `Kind` is the adapter's command line plus what it offers beyond ACP: a steering method, session options (ACP
-config options set on every session), Claude-style `_meta`, a rate-limit report. An agent that cannot resume a
+config options set on every session), Claude-style `_meta`, a rate-limit report, the prompt that compacts its context
+(`/compact` for Claude and Codex; a kind without one is never compacted). An agent that cannot resume a
 session but can load one is loaded, with the history it replays kept out of the log.
 
 ## Status
@@ -185,7 +191,8 @@ python3 -m unittest discover -s acppool/tests -t .
 ```
 
 They run the supervisor over a miniature ACP agent ([`acppool/tests/fake_agent.py`](acppool/tests/fake_agent.py))
-in a temporary folder, with no network and no agent installed.
+in a temporary folder, with no network and no agent installed. CI runs them on every Python from 3.10, on Linux and
+macOS, with a lint (`ruff check`), a type check (`mypy`) and the example page's typecheck and build.
 
 ## License
 
