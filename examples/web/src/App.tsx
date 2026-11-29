@@ -6,7 +6,7 @@ import { Plus, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { CtxBar, GiveButton, NeedRow, NeedsYou, StateBadge, StateDot, WorkerThread, ago, anyWorker, pool, says, stateOf, waits, type Block, type BoardEvent, type JobBlock, type Worker } from "./acppool/index.js";
+import { CtxBar, GiveButton, NeedRow, NeedsYou, StateBadge, StateDot, WorkerThread, ago, anyWorker, home, pool, says, stateOf, waits, type Block, type BoardEvent, type JobBlock, type Worker } from "./acppool/index.js";
 import { load, post, say, useBoard, useSaid, type Task } from "./board.js";
 
 const clock = (at?: string) => at ? new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : "";
@@ -157,7 +157,7 @@ function Header({ w, name, tasks }: { w?: Worker; name: string; tasks: Task[] })
   const on = w?.job && tasks.find((t) => t.id === w.job!.name)?.title;
   return <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b px-4 py-2.5">
     <div className="flex min-w-0 items-center gap-2"><b className="text-base">{name}</b>{w && <StateBadge st={w.status} small />}</div>
-    <span className="min-w-0 truncate text-xs text-muted-foreground">{!w ? "left the board" : on ? `on “${on}”` : `in ${w.cwd.replace(/^\/Users\/[^/]+/, "~")}`}{w?.live?.since && `, since ${ago(w.live.since)}`}</span>
+    <span className="min-w-0 truncate text-xs text-muted-foreground">{!w ? "left the board" : on ? `on “${on}”` : `in ${home(w.cwd)}`}{w?.live?.since && `, since ${ago(w.live.since)}`}</span>
     {w && <div className="ml-auto flex items-center gap-1.5"><CtxBar w={w} compact />
       <Button size="sm" variant="ghost" className="h-7 text-xs" title="A fresh session: what it was given waits for your next message" onClick={() => act("clear", `${name} starts a fresh session`)}>Clear</Button>
       {removing

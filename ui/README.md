@@ -45,8 +45,9 @@ The `answer` action carries a JSON string with `question_id` and `text`. Pass bo
 
 `give` (how a piece of work goes to a worker, `act(worker, "give", item)` by default), `upload` and `accept` (a
 file attached to a message, and the line the message carries for it), `inline`, `rich`,
-`jobTitle`, `hue`, `autoCompact`, `states` (your own states, or the pool's in your words) and `useHighlight` (a
-hook that highlights code, shiki say; plain lines without) are optional.
+`jobTitle`, `hue`, `autoCompact`, `states` (your own states, or the pool's in your words), `runStatus` (what a
+worker waiting on a run is asked for its status) and `useHighlight` (a hook that highlights code, shiki say; plain
+lines without) are optional.
 
 Then draw them anywhere: `<GiveButton kind="issue" name="#42" />`, `<StateBadge st={w.status} />`,
 `<PermissionAsk w={w} />`, `<Steps steps={turn.steps} />`. A board with its own suggestions or its own give menu

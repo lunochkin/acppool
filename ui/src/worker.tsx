@@ -9,7 +9,7 @@ import { Callout, SmallButton, Warn } from "./kit.js";
 import type { Worker } from "./types.js";
 import { cn } from "@/lib/utils";
 
-export const home = (p: string) => p.replace(/^\/Users\/[^/]+/, "~");
+export const home = (p: string) => p.replace(/^\/(?:Users|home)\/[^/]+/, "~");
 export const For = ({ at }: { at: string }) => <span className="cursor-help" title={`since ${stamp(at)}`}>{ago(at) === "now" ? "just now" : `for ${ago(at)}`}</span>;
 
 // a worker's state at a glance: one colour each, the working one pulsing
@@ -34,9 +34,9 @@ export function CtxBar({ w, withButton, compact }: { w: Worker; withButton?: boo
   const c = w.context;
   if (!c || c.used == null) return null;
   const auto = p.autoCompact(), level = c.pct >= 80 ? "high" : c.pct >= 50 ? "mid" : "low";
-  const btn = withButton && w.live && w.status !== "gone"
+  const btn = withButton && w.live && w.live.compact !== null && w.status !== "gone"
     ? (w.compactDue ? <span className="text-warn-ink">compacts after its current job</span>
-      : <SmallButton title={isFree(w) || ["idle", "stopped", "quiet"].includes(w.status) ? "Compact now: it is between jobs" : "Compact once its current job is done"}
+      : <SmallButton title={isFree(w) ? "Compact now: it is between jobs" : "Compact once its current job is done"}
         disabled={compacting} onClick={() => p.act(w.name, "compact", "", `${w.name}: compaction asked for`)}>{isFree(w) ? "Compact now" : "Compact after this job"}</SmallButton>)
     : w.compactDue ? <span className="text-warn-ink">compacts next</span> : null;
   return (
@@ -76,10 +76,6 @@ export function Cleared({ w }: { w: Worker }) {
     <SmallButton variant="outline" disabled={busy} onClick={() => void p.act(w.name, "continue", "", `${w.name} has its job again`)}>Send it the job now</SmallButton></Callout>;
 }
 
-// what a worker on a run is asked for its status: woken, it answers with a note (a tool call, so it is not left in a
-// thought), then waits again
-const STATUS = "Where does your run stand? Without stopping it, answer with `note` on your task, in full: what is done, what runs now and what is left, with the time you expect each part to finish and the whole run to end. Then call `wait` again on the same process and end your turn.";
-
 // a worker waiting on a run in the background: woken when the process ends, or now on Check now
 export function Running({ w }: { w: Worker }) {
   const p = pool(), busy = usePending(w.name, "continue"), r = w.waiting;
@@ -89,7 +85,7 @@ export function Running({ w }: { w: Worker }) {
     <span className="flex flex-wrap gap-1.5"><SmallButton variant="outline" disabled={busy} title="Wake it now to look at the run; it waits again if the run still goes"
       onClick={(e) => { e.stopPropagation(); void p.act(w.name, "continue", "", `${w.name} checks its run now`); }}>Check now</SmallButton>
       <SmallButton variant="outline" disabled={busy} title="Ask it where the run stands and when it should finish; it waits again after"
-        onClick={(e) => { e.stopPropagation(); void p.act(w.name, "continue", STATUS, `${w.name} reports its run's status`); }}>Status and time left</SmallButton></span></Callout>;
+        onClick={(e) => { e.stopPropagation(); void p.act(w.name, "continue", p.runStatus, `${w.name} reports its run's status`); }}>Status and time left</SmallButton></span></Callout>;
 }
 
 // what its agent last said about itself, when it does not run

@@ -27,9 +27,14 @@ export interface PoolSetup {
   // sends as an image, say); no attaching when not given. accept: the files it takes, "*" when not given
   upload?: (file: File) => Promise<string>;
   accept?: string;
+  // what a worker waiting on a run is asked by "Status and time left": a board whose agents have a tool to report
+  // with names it here
+  runStatus?: string;
   // code highlighted, a node per line (a hook: shiki, say); plain lines when not given
   useHighlight?: (code: string, lang: string) => ReactNode[];
 }
+
+const RUN_STATUS = "Where does your run stand? Without stopping it, say in full what is done, what runs now and what is left, with the time you expect each part to finish and the whole run to end. Then call `wait` again on the same process and end your turn.";
 
 let current: PoolSetup | null = null;
 
@@ -50,7 +55,7 @@ export function usePending(worker: string, action: string): boolean {
 export function pool(): Required<PoolSetup> {
   if (!current) throw new Error("acppool/ui: call setupPool first");
   return {
-    md: (t) => t, inline: (t) => t, jobTitle: (j) => j.name, hue: () => 210, autoCompact: () => 0, states: {},
+    md: (t) => t, inline: (t) => t, jobTitle: (j) => j.name, hue: () => 210, autoCompact: () => 0, states: {}, runStatus: RUN_STATUS,
     give: (worker, item, msg) => current!.act(worker, "give", JSON.stringify(item), msg),
     ...current, rich: current.rich || current.inline || ((t) => t),
   } as Required<PoolSetup>;

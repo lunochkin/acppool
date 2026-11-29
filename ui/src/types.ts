@@ -7,15 +7,16 @@ export interface Job { kind: string; name: string; at: string; brief?: string; n
 export interface QPart { text: string; options: string[]; recommend: string | null }
 export interface Question { id?: string; text: string; at: string; answer: string | null; options: string[]; recommend: string | null; parts?: QPart[] }
 // a permission the agent asks before a tool runs, and the choices its agent offers
-export interface Permission { call?: string | null; tool: string | null; options: { id: string; name: string | null; kind: string | null }[] }  // call: the tool call it asks about
+export interface Permission { id?: string; call?: string | null; tool: string | null; options: { id: string; name: string | null; kind: string | null }[] }  // call: the tool call it asks about
 // the agent as its supervisor keeps it: null once it is not running
 export interface Live {
   agent: string; cwd: string; session: string | null; state: "starting" | "idle" | "busy" | "asking" | "crashed" | "failed" | string;
-  turn?: { stop?: string | null; error?: string }; since: string; error: string | null; usage?: { used?: number; size?: number; cost?: { amount: number; currency: string } }; permission: Permission | null;
+  compact?: string | null;  // what compacts its context; null: its agent has no way to
+  turn?: { began?: string | null; stop?: string | null; error?: string }; since: string; error: string | null; usage?: { used?: number; size?: number; cost?: { amount: number; currency: string } }; permission: Permission | null;
 }
 export interface Worker {
   name: string; cwd: string; agent: string; status: string; live: Live | null;
-  job: Job | null; queue: Job[]; inbox: { text: string; at: string }[]; question: Question | null;
+  job: Job | null; queue: Job[]; inbox: { id?: string; text: string; at: string }[]; question: Question | null;
   context?: { used: number; window: number; pct: number };
   held?: boolean; compactDue?: boolean;
   waiting?: { pid: number; what: string; output?: string; at: string };

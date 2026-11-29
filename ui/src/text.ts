@@ -12,7 +12,7 @@ export function splitLead(body: string): [string, string] {
   return [lead, [tail, ...more].filter((x) => x.trim()).join("\n\n")];
 }
 
-// a question as context, lettered options and a recommendation: given so by `ask --option`, or read from "(A) … (B) …" in its text
+// a question as context, lettered options and a recommendation: given so as the `ask` tool's `options`, or read from "(A) … (B) …" in its text
 export function questionParts(q: { text: string; options?: string[]; recommend?: string | null }): QuestionParts {
   // an agent may letter its options itself ("A: …", "(A) …"); the board letters them, so that goes
   if (q.options?.length) return { lead: q.text, options: q.options.map((text, i) => ({ key: String.fromCharCode(65 + i),

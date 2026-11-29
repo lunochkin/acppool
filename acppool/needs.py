@@ -8,7 +8,7 @@ from typing import Callable
 
 def options(q: dict) -> tuple[list[tuple[str, str]], str | None]:
     """A question's lettered options and the one recommended, read as the page reads them (`questionParts` in
-    ui/core/text.ts): given by `ask --option`, else "(A) … (B) …" in its text, else one per line."""
+    ui/src/text.ts): given as the `ask` tool's `options`, else "(A) … (B) …" in its text, else one per line."""
     if q.get("parts"):
         return [], None
     if q.get("options"):
