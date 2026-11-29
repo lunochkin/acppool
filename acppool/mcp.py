@@ -18,7 +18,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from acppool import pool
 from acppool.pool import SqliteStore, Store
@@ -54,7 +54,7 @@ def questions(a: dict) -> tuple[str, list[str], str | None, list[dict]]:
     """An ask's arguments, checked: its text, options and recommended letter, and with `questions` the several asked
     together, each {text, options, recommend}; one of them alone is asked as one."""
     text, options, recommend = (a.get("question") or "").strip(), list(a.get("options") or []), _letter(a.get("recommend"))
-    parts = [{"text": (p.get("question") or "").strip(), "options": list(p.get("options") or []),
+    parts: list[dict[str, Any]] = [{"text": (p.get("question") or "").strip(), "options": list(p.get("options") or []),
               "recommend": _letter(p.get("recommend"))} for p in a.get("questions") or []]
     for n, (opts, rec) in enumerate([(options, recommend)] + [(p["options"], p["recommend"]) for p in parts]):
         if rec and not (len(rec) == 1 and 0 <= ord(rec) - 65 < len(opts)):
@@ -109,8 +109,8 @@ def pool_tools(store: Store, on_ask: Callable[[str, dict], None] | None = None,
 
     def wait(me: str, a: dict) -> str:
         try:
-            pid = int(a.get("pid"))
-        except (TypeError, ValueError):
+            pid = int(a["pid"])
+        except (KeyError, TypeError, ValueError):
             raise ValueError("give the run's process id, as `pid`") from None
         what, output = (a.get("what") or "").strip() or f"process {pid}", a.get("output") or ""
         pool.wait(store, me, pid, what, output)

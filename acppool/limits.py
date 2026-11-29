@@ -85,7 +85,8 @@ def from_claude(report: dict, seen: float, source: str = "agents") -> dict[str, 
     if not isinstance(report, dict):
         return out
     seen = _seen(report.get("at"), seen)
-    windows = report.get("unifiedWindows") if isinstance(report.get("unifiedWindows"), dict) else {}
+    unified = report.get("unifiedWindows")
+    windows: dict = unified if isinstance(unified, dict) else {}
     own = report.get("rateLimitType")
     if isinstance(own, str) and _number(report.get("utilization")) is not None:
         windows = {**windows, own: report}
@@ -124,8 +125,9 @@ def from_codex(rate_limits: dict, seen: float) -> dict[str, Limit]:
     """Codex's `rateLimits` (its primary and secondary windows), named as Claude's windows are."""
     out: dict[str, Limit] = {}
     for w in (rate_limits.get("primary"), rate_limits.get("secondary")) if isinstance(rate_limits, dict) else ():
-        pct = _number(w.get("usedPercent")) if isinstance(w, dict) else None
-        mins = w.get("windowDurationMins") if isinstance(w, dict) else None
+        if not isinstance(w, dict):
+            continue
+        pct, mins = _number(w.get("usedPercent")), w.get("windowDurationMins")
         if pct is None or not isinstance(mins, int):
             continue
         name = CODEX_WINDOWS.get(mins, f"{mins}m")
@@ -140,10 +142,12 @@ def codex(command: list[str] | None = None, timeout: float = 20) -> dict[str, Li
                              stderr=subprocess.DEVNULL, text=True)
     except OSError:
         return {}
+    stdin, stdout = p.stdin, p.stdout
+    assert stdin and stdout  # both are pipes
     replies: queue.Queue = queue.Queue()
 
     def read() -> None:  # a thread: select on the pipe would miss lines already in the reader's buffer
-        for line in p.stdout:
+        for line in stdout:
             replies.put(line)
         replies.put(None)
 
@@ -152,8 +156,8 @@ def codex(command: list[str] | None = None, timeout: float = 20) -> dict[str, Li
     try:
         for msg in ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "acppool", "version": "0"}}},
                     {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}):
-            p.stdin.write(json.dumps(msg) + "\n")
-        p.stdin.flush()
+            stdin.write(json.dumps(msg) + "\n")
+        stdin.flush()
         end = time.time() + timeout
         while (left := end - time.time()) > 0:
             line = replies.get(timeout=left)
@@ -168,7 +172,7 @@ def codex(command: list[str] | None = None, timeout: float = 20) -> dict[str, Li
         p.kill()
         p.wait()
         reader.join(1)  # the pipe is at its end now
-        for pipe in (p.stdin, p.stdout):
+        for pipe in (stdin, stdout):
             try:
                 pipe.close()
             except OSError:

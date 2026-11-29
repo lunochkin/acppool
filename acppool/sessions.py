@@ -118,7 +118,8 @@ def job_stretches(logs: Path, job: str) -> list[dict]:
     message, stay in it), and a session taken up again after a restart (`why` resume) carries on the job it was on.
     Each stretch has its session's fields (as `all_sessions` gives them, `worker` included), its own `from` and `to`
     (local times; `to` None: to the session's end) and its `events`, the log's, for `client.steps` or `fold`."""
-    out, on = [], {}  # on: the job each session id was last on, carried into the session that resumes it
+    out: list[dict] = []
+    on: dict[str, str | None] = {}  # the job each session id was last on, carried into the session that resumes it
     for s in of_job(logs, job):
         cur = on.get(s["session"]) if s["why"] == "resume" else None
         start = 0 if cur == job else None
@@ -187,7 +188,10 @@ def _step(e: dict, at: str, calls: dict) -> dict | None:
 def fold(log: list[dict]) -> tuple[list[dict], list[dict]]:
     """A session's events as its turns (the brief a job's turn was sent, the steps it took, the words it ended on)
     and what befell the agent between turns."""
-    turns, cur, calls, loose = [], None, {}, []
+    turns: list[dict] = []
+    loose: list[dict] = []
+    cur: dict | None = None
+    calls: dict[str, dict] = {}
     for e in log:
         at = datetime.datetime.fromisoformat(e["at"]).astimezone().strftime(ISO)
         if e["kind"] == "prompt":
@@ -273,8 +277,8 @@ def tokens(e: dict) -> dict[str, list[int]]:
                     c.get("cachedInputTokens", 0), c.get("outputTokens", 0)]
         return {m["model"]: n(m.get("token_count") or {}) for m in e["models"]}
     u = e.get("usage") or {}
-    n = [u.get(k, 0) for k in ("inputTokens", "cachedWriteTokens", "cachedReadTokens", "outputTokens")]
-    return {"?": n} if any(n) else {}
+    counts = [u.get(k, 0) for k in ("inputTokens", "cachedWriteTokens", "cachedReadTokens", "outputTokens")]
+    return {"?": counts} if any(counts) else {}
 
 
 def turns_since(logs: Path, read: dict) -> tuple[list[dict], dict]:

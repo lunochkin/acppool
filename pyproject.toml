@@ -25,6 +25,15 @@ Issues = "https://github.com/lunochkin/acppool/issues"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.ruff.lint]
+select = ["F"]  # pyflakes: names undefined or unused; the layout is the code's own
+
+[tool.mypy]
+files = ["acppool"]
+exclude = ["acppool/tests/"]
+python_version = "3.10"  # the oldest it runs on
+warn_unused_ignores = true
+
 [tool.hatch.build.targets.wheel]
 packages = ["acppool"]
 
