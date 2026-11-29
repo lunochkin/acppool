@@ -22,6 +22,18 @@ class Library(unittest.TestCase):
                     top = n.split(".")[0]
                     self.assertTrue(top == "acppool" or top in sys.stdlib_module_names, f"{f.name} imports {n}")
 
+    def test_its_annotations_hold_on_every_python_it_supports(self):
+        """Python 3.14 reads an annotation only when asked; before it, one that fails keeps its module from importing."""
+        import importlib
+        import inspect
+        for f in sorted(Path(__file__).resolve().parent.parent.glob("*.py")):
+            module = importlib.import_module(f"acppool.{f.stem}")
+            owners = [module] + [c for c in vars(module).values() if inspect.isclass(c) and c.__module__ == module.__name__]
+            for owner in owners:
+                for name, x in vars(owner).items():
+                    if inspect.isfunction(getattr(x, "__func__", x)):
+                        getattr(x, "__func__", x).__annotations__  # raises where an annotation cannot be read
+
     def test_its_mcp_server_asks_and_waits_for_the_agent_it_serves(self):
         import io
         import os
@@ -228,6 +240,7 @@ class Library(unittest.TestCase):
 
             def call(self, op, **args):
                 self.sent.append(op)
+                self.text = args.get("text", "")
                 if "before_reset" in args:
                     args["before_reset"]()
                 return {}
@@ -245,9 +258,14 @@ class Library(unittest.TestCase):
         control.clear(app, w)
         self.assertEqual(sup.sent, ["prompt", "reset"])  # as /clear: nothing sent
         self.assertTrue(store.read()[w]["job"]["await"])
-        self.assertTrue(store.read()[w]["job"]["brief"].startswith("Your context was cleared"))
+        self.assertEqual(store.read()[w]["job"]["brief"], "t")  # its brief stays its own
         control.say(app, w, "go on")
         self.assertEqual(sup.sent[-1], "prompt")  # the held job, with what the human said
+        self.assertEqual(sup.text.count("Your context was cleared"), 1)
+        control.clear(app, w)
+        control.say(app, w, "once more")
+        self.assertEqual(sup.text.count("Your context was cleared"), 1)  # said once each time it is cleared
+        self.assertNotIn("cleared", store.read()[w]["job"])
         self.assertEqual(control.end(app, w), "w: t ended")
         self.assertEqual(store.read()[w]["job"]["name"], "j")  # the next, given at the end of the turn
         self.assertEqual(control.reset(app, w), "w: reset, j back to the pool")
@@ -449,6 +467,221 @@ class Library(unittest.TestCase):
         self.assertIn("please retry", sup.call.call_args.kwargs["text"])
         control.end(app, w)
         self.assertEqual(store.read()[w]["job"]["name"], "next")
+
+    def test_a_cancelled_turn_leaves_its_job_open(self):
+        from unittest.mock import Mock
+        from acppool import control, pool, push
+        store, sup = pool.MemoryStore(), Mock()
+        app = push.App(store, sup)  # the simplest app: a job is over when its turn ends
+        w = pool.join(store, set(), "/tmp", names=["w"])
+        pool.assign(store, w, "work", "first", "first", taken="now")
+        pool.queue(store, w, "work", "next")
+        live = {"state": "busy", "turn": {"began": "2026-01-01T00:00:00+00:00", "stop": None}}
+        sup.agents.side_effect = lambda: {w: live}
+        control.interrupt(app, w)
+        self.assertEqual(sup.call.call_args.args, ("cancel",))
+        live.update(state="idle", turn={**live["turn"], "stop": "cancelled"})
+        control.hold(app, w, False)
+        self.assertEqual(store.read()[w]["job"]["name"], "first")  # stopped, not done: the next stays queued
+        self.assertEqual(pool.workers(store, {w: live})[0]["status"], "stopped")
+        control.carry_on(app, w)
+        self.assertIn("Carry on with your job", sup.call.call_args.kwargs["text"])
+        live["turn"] = {**live["turn"], "stop": "end_turn"}
+        self.assertEqual(push.advance(app, w), "job")
+        self.assertEqual(store.read()[w]["job"]["name"], "next")
+
+    def test_a_slow_agent_holds_only_its_own_advance_and_the_lock_taken_whole_holds_them_all(self):
+        import threading
+        from acppool import pool, push
+        answers, asked = threading.Event(), []
+        self.addCleanup(answers.set)
+
+        class Supervisor:
+            def call(self, op, **args):
+                asked.append(args["name"])
+                if args["name"] == "a":
+                    answers.wait(5)
+                return {}
+
+            def agents(self):
+                return {n: {"state": "idle"} for n in ("a", "b")}
+
+        store = pool.MemoryStore()
+        app = push.App(store, Supervisor())
+        for n in ("a", "b"):
+            pool.join(store, set(), "/x", names=[n])
+            pool.queue(store, n, "task", n)
+        slow = threading.Thread(target=push.advance, args=(app, "a"))
+        slow.start()
+        for _ in range(200):
+            if asked:
+                break
+            time.sleep(0.01)
+        self.assertEqual(push.advance(app, "b"), "job")  # not behind a's
+        taken, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def whole():
+            with push.LOCK:
+                taken.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=whole)
+        holder.start()
+        self.assertFalse(taken.wait(0.1))  # taken whole, it waits for the advance under way
+        answers.set()
+        slow.join(5)
+        self.assertTrue(taken.wait(5))
+        later = threading.Thread(target=push.advance, args=(app, "b"))
+        later.start()
+        later.join(0.1)
+        self.assertTrue(later.is_alive())  # and keeps every other out
+        release.set()
+        later.join(5)
+        holder.join(5)
+        self.assertFalse(later.is_alive() or holder.is_alive())
+        self.assertTrue(store.read()["a"]["job"]["taken"])
+
+    def test_the_push_passes_over_a_worker_whose_advance_has_not_returned(self):
+        import threading
+        from acppool import pool, push
+        answers = threading.Event()
+        self.addCleanup(answers.set)
+
+        class Supervisor:
+            def call(self, op, **args):
+                if args["name"] == "a":
+                    answers.wait(5)
+                return {}
+
+            def agents(self):
+                return {n: {"state": "idle"} for n in ("a", "b")}
+
+        store = pool.MemoryStore()
+        app = push.App(store, Supervisor())
+        for n in ("a", "b"):
+            pool.join(store, set(), "/x", names=[n])
+            pool.queue(store, n, "task", n)
+        stop, errors = threading.Event(), []
+        self.addCleanup(stop.set)
+        t = threading.Thread(target=push.run, args=(lambda: app, 0.01, stop, errors.append))
+        t.start()
+        taken = lambda n: store.read()[n].get("run") == n  # its run stays once its job was sent
+        for _ in range(300):
+            if taken("b"):
+                break
+            time.sleep(0.01)
+        self.assertEqual((taken("b"), taken("a")), (True, False))
+        answers.set()
+        for _ in range(300):
+            if taken("a"):
+                break
+            time.sleep(0.01)
+        stop.set()
+        t.join(2)
+        self.assertEqual((taken("a"), errors, t.is_alive()), (True, [], False))
+
+    def test_ending_a_job_not_acknowledged_goes_by_whether_its_prompt_reached_the_agent(self):
+        from unittest.mock import Mock
+        from acppool import control, pool, push
+        store, sup = pool.MemoryStore(), Mock()
+        app = push.App(store, sup)
+        w = pool.join(store, set(), "/tmp", names=["w"])
+
+        def prepared(name, dispatch):
+            pool.assign(store, w, "work", name, name)
+            with store.changing() as p:
+                p[w]["job"]["_dispatch"] = {"id": dispatch, "text": name, "job": {"kind": "work", "name": name, "run": name},
+                                            "marks": {}, "before": None, "messages": []}
+
+        prepared("first", "d1")  # it reached the agent, whose turn is of it; the store never heard
+        sup.agents.return_value = {w: {"state": "busy", "turn": {"began": "t", "stop": None, "dispatch": "d1"}}}
+        control.end(app, w)
+        self.assertTrue(store.read()[w]["job"]["ended"])  # kept: it ends with its turn
+        sup.call.assert_not_called()
+        sup.agents.return_value = {w: {"state": "idle", "turn": {"began": "t", "stop": "end_turn", "dispatch": "d1"}}}
+        self.assertEqual(push.advance(app, w), "job")  # acknowledged: the supervisor takes d1 once
+        push.advance(app, w)
+        self.assertIsNone(store.read()[w]["job"])
+        prepared("second", "d2")  # this one did not: the agent's latest turn is still d1's
+        sent = sup.call.call_count
+        control.end(app, w)
+        self.assertIsNone(store.read()[w]["job"])
+        self.assertEqual(sup.call.call_count, sent)  # gone back unsent
+
+    def test_what_the_push_sends_is_taken_once_and_messages_sent_again_are_the_same_ones(self):
+        from unittest.mock import Mock
+        from acppool import control, pool, push
+        store, sup = pool.MemoryStore(), Mock()
+        app = push.App(store, sup)
+        w = pool.join(store, set(), "/tmp", names=["w"])
+        sup.agents.return_value = {w: {"state": "idle", "session": "s1"}}
+        sup.call.return_value = {}
+        pool.ask(store, w, "which?")
+        q = store.read()[w]["question"]["id"]
+        control.answer(app, w, "A", q)
+        self.assertEqual(sup.call.call_args.kwargs["dispatch"], f"answer-{q}")
+        pool.message(store, w, "one")
+        sup.call.side_effect = RuntimeError("no supervisor")
+        self.assertEqual(push.advance(app, w), "")
+        marked = store.read()[w]["inbox"][0]["dispatch"]
+        pool.message(store, w, "two")
+        sup.call.side_effect = None
+        self.assertEqual(push.advance(app, w), "messages")
+        again = sup.call.call_args.kwargs
+        self.assertEqual((again["text"], again["dispatch"]), ("Message from the pool: one", marked))
+        self.assertEqual(push.advance(app, w), "messages")  # what came meanwhile goes in the next
+        self.assertEqual(sup.call.call_args.kwargs["text"], "Message from the pool: two")
+        self.assertNotEqual(sup.call.call_args.kwargs["dispatch"], marked)
+        self.assertEqual(store.read()[w]["inbox"], [])
+
+    def test_a_worker_is_compacted_with_its_kinds_own_prompt_or_not_at_all(self):
+        from unittest.mock import Mock
+        from acppool import control, pool, push
+        store, sup = pool.MemoryStore(), Mock()
+        app = push.App(store, sup)
+        w = pool.join(store, set(), "/tmp", names=["w"])
+        sup.call.return_value = {}
+        sup.agents.return_value = {w: {"state": "idle", "agent": "goose", "compact": None}}
+        with self.assertRaisesRegex(ValueError, "goose that has no compaction"):
+            control.compact(app, w)
+        pool.mark(store, w, "compactDue", True)
+        self.assertEqual(push.advance(app, w), "")
+        sup.call.assert_not_called()
+        sup.agents.return_value = {w: {"state": "idle", "session": "s1", "compact": "/squash"}}
+        self.assertEqual(push.advance(app, w), "compact")
+        self.assertEqual((sup.call.call_args.kwargs["text"], sup.call.call_args.kwargs["dispatch"]), ("/squash", "compact-s1-"))
+        self.assertFalse(store.read()[w]["compactDue"])
+        sup.agents.return_value = {w: {"state": "idle"}}  # a supervisor from before kinds said: as it was
+        control.compact(app, w)
+        self.assertEqual(sup.call.call_args.kwargs["text"], "/compact")
+
+    def test_the_pools_stamps_carry_their_offset_and_one_without_reads_as_local_time(self):
+        import datetime
+        from acppool import pool
+        store = pool.MemoryStore()
+        w = pool.join(store, set(), "/tmp", names=["w"])
+        pool.assign(store, w, "work", "first", "first")
+        pool.ask(store, w, "which?")
+        pool.message(store, w, "hi")
+        m = store.read()[w]
+        for at in (m["joined"], m["job"]["at"], m["question"]["at"], m["inbox"][0]["at"]):
+            self.assertIsNotNone(datetime.datetime.fromisoformat(at).utcoffset(), at)
+        self.assertIsNone(datetime.datetime.fromisoformat(pool.now()).utcoffset())  # an app's own events stay as they were
+        ago = datetime.datetime.now().astimezone() - datetime.timedelta(seconds=90)
+        for at in (ago.isoformat(timespec="seconds"), ago.replace(tzinfo=None).isoformat(timespec="seconds"),
+                   ago.astimezone(datetime.timezone.utc).isoformat(timespec="seconds")):
+            self.assertAlmostEqual(pool.age(at), 90, delta=2, msg=at)  # with its offset, without one, in another zone
+        # a record from before stamps carried an offset, beside the supervisor's, which always did
+        with store.changing() as p:
+            p[w]["job"]["taken"] = "2026-01-01T10:00:00"
+            p[w]["question"] = None
+            p[w]["waiting"] = {"pid": 1, "born": "x", "what": "a run", "at": "2026-01-01T10:00:05"}
+            p["v"] = {**p[w], "name": "v", "joined": "2020-01-01T00:00:00"}
+        turn = lambda at: {"turn": {"began": datetime.datetime.fromisoformat(at).astimezone().isoformat(), "stop": "end_turn"}}
+        self.assertFalse(pool.replied(store.read()[w], turn("2026-01-01T10:00:05")))  # the turn that started the run
+        self.assertTrue(pool.replied(store.read()[w], turn("2026-01-01T10:00:06")))
+        self.assertEqual([x["name"] for x in pool.workers(store, {})], ["v", "w"])  # by when they joined, either form
 
     def test_takeback_checks_execution_state_and_withdraws_an_old_question(self):
         from unittest.mock import Mock

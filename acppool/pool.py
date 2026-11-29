@@ -19,8 +19,6 @@ import uuid
 from pathlib import Path
 from typing import ContextManager, Iterator, Protocol
 
-from acppool.sessions import local
-
 NAMES = ["ada", "basil", "cleo", "dax", "edda", "finn", "gus", "hana", "ivo", "juno", "kai", "lumi"]
 
 
@@ -127,11 +125,25 @@ class JsonStore:
 
 
 def now() -> str:
+    """Local time without its offset, as `sessions` gives a turn's: what an app stamps its own events with, to set
+    them beside a thread."""
     return datetime.datetime.now().isoformat(timespec="seconds")
 
 
+def stamp() -> str:
+    """When the pool writes a record: local time with its offset, so it is the same moment read in another zone or
+    after the clocks change."""
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def when(at: str) -> datetime.datetime:
+    """A stamp as a moment. One without an offset is local time: the pool's records before they carried one, an app's own."""
+    t = datetime.datetime.fromisoformat(at)
+    return t if t.tzinfo else t.astimezone()
+
+
 def age(at: str) -> float:
-    return (datetime.datetime.now() - datetime.datetime.fromisoformat(at)).total_seconds()
+    return (datetime.datetime.now(datetime.timezone.utc) - when(at)).total_seconds()
 
 
 def member(pool: dict, name: str) -> dict:
@@ -152,7 +164,7 @@ def join(store: Store, taken: set[str], cwd: str, agent: str = "claude", names: 
             while name in pool or name in taken:
                 suffix += 1
                 name = f"{base}-{suffix}"
-        pool[name] = {"name": name, "joined": now(), "cwd": cwd, "agent": agent, "job": None, "queue": [], "inbox": [],
+        pool[name] = {"name": name, "joined": stamp(), "cwd": cwd, "agent": agent, "job": None, "queue": [], "inbox": [],
                       "question": None}
     return name
 
@@ -185,7 +197,7 @@ def ask(store: Store, name: str, text: str, options: list[str] | None = None, re
     the answer is its next prompt."""
     with store.changing() as pool:
         w = member(pool, name)
-        w["question"] = {"id": uuid.uuid4().hex, "text": text, "at": now(), "answer": None, "options": options or [], "recommend": recommend,
+        w["question"] = {"id": uuid.uuid4().hex, "text": text, "at": stamp(), "answer": None, "options": options or [], "recommend": recommend,
                          **({"parts": parts} if parts else {})}
 
 
@@ -203,12 +215,12 @@ def wait(store: Store, name: str, pid: int, what: str, output: str = "") -> None
     if not started:
         raise ValueError(f"no process {pid} runs: start the run, then call wait with its pid")
     with store.changing() as pool:
-        member(pool, name)["waiting"] = {"pid": pid, "born": started, "what": what, "output": output, "at": now()}
+        member(pool, name)["waiting"] = {"pid": pid, "born": started, "what": what, "output": output, "at": stamp()}
 
 
 def run_over(w: dict) -> bool:
     r = w.get("waiting")
-    return bool(r) and born(r["pid"]) != r["born"]
+    return bool(r and born(r["pid"]) != r["born"])
 
 
 def answer(store: Store, name: str, text: str, question_id: str) -> None:
@@ -229,7 +241,7 @@ def assign(store: Store, name: str, kind: str, target: str, brief: str, **extra)
             raise ValueError(f"{name} is held; release it first")
         if w["job"]:
             raise ValueError(f"{name} already holds {w['job']['name']}")
-        w["job"] = {"kind": kind, "name": target, "brief": brief, "at": now(), **{k: v for k, v in extra.items() if v}}
+        w["job"] = {"kind": kind, "name": target, "brief": brief, "at": stamp(), **{k: v for k, v in extra.items() if v}}
 
 
 def free(w: dict, a: dict | None = None) -> bool:
@@ -247,7 +259,7 @@ def queue(store: Store, name: str, kind: str, target: str, first: bool = False, 
         q = w.setdefault("queue", [])
         if any(x["kind"] == kind and x["name"] == target for x in q) or (w["job"] and w["job"]["name"] == target):
             raise ValueError(f"{name} already has {target}")
-        item = {"kind": kind, "name": target, "at": now(), **{k: v for k, v in extra.items() if v}}
+        item = {"kind": kind, "name": target, "at": stamp(), **{k: v for k, v in extra.items() if v}}
         if first:
             at = 0
         if at is not None:
@@ -334,7 +346,7 @@ def select(queue: list[dict], judge) -> tuple[dict | None, list[dict], list[dict
 
 
 def inbox_message(text: str) -> dict:
-    return {"id": uuid.uuid4().hex, "text": text, "at": now()}
+    return {"id": uuid.uuid4().hex, "text": text, "at": stamp()}
 
 
 def message(store: Store, name: str, text: str) -> None:
@@ -349,7 +361,7 @@ def replied(w: dict, a: dict) -> bool:
     t = a.get("turn") or {}
     if not (w["job"] and w["job"].get("taken")) or t.get("stop") != "end_turn" or not t.get("began"):
         return False
-    return not w.get("waiting") or local(t["began"]) > w["waiting"]["at"]
+    return not w.get("waiting") or when(t["began"]) > when(w["waiting"]["at"])
 
 
 def status(w: dict, a: dict | None) -> str:
@@ -383,4 +395,4 @@ def status(w: dict, a: dict | None) -> str:
 def workers(store: Store, known: dict[str, dict]) -> list[dict]:
     """Each member with its agent's record (`agent` stays its kind) and its status, from the supervisor's agents."""
     return sorted(({**w, "live": known.get(w["name"]), "status": status(w, known.get(w["name"]) or {})}
-                   for w in store.read().values()), key=lambda w: w["joined"])
+                   for w in store.read().values()), key=lambda w: when(w["joined"]))

@@ -31,6 +31,13 @@ def _running(app: App, name: str) -> bool:
     return (app.supervisor.agents().get(name) or {}).get("state") in ("busy", "asking")
 
 
+def _started(app: App, name: str, job: dict) -> bool:
+    """Whether the job's prompt reached its agent: acknowledged, or prepared and the one its agent's latest turn is of."""
+    sent = (job.get("_dispatch") or {}).get("id")
+    turn = (app.supervisor.agents().get(name) or {}).get("turn") or {}
+    return bool(job.get("taken")) or (bool(sent) and turn.get("dispatch") == sent)
+
+
 def _stop_turn(app: App, name: str) -> None:
     """A turn running cancelled, and its end waited for."""
     if _running(app, name):
@@ -76,7 +83,7 @@ def move(app: App, name: str, item: str, to: str) -> str:
         raise ValueError(f"{name} does not hold {item}")
     if from_job and (found.get("taken") or found.get("_dispatch")):
         raise ValueError(f"{name} has started {item}; stop it first, then give it")
-    fields = ("at", "taken", "await", "before", "ended") if from_job else ("at",)
+    fields = ("at", "taken", "await", "cleared", "before", "ended") if from_job else ("at",)
     moved = {k: v for k, v in found.items() if k not in fields}
     immediate = pool.free(dst, known[to])
     brief = (moved.get("brief") or app.brief(moved, to)) if immediate else None
@@ -94,7 +101,7 @@ def move(app: App, name: str, item: str, to: str) -> str:
             q["kind"] == moved["kind"] and q["name"] == item for q in dst["queue"]
         ):
             raise ValueError(f"{to} already has {item}")
-        moved["at"] = pool.now()
+        moved["at"] = pool.stamp()
         if immediate and pool.free(dst, known[to]):
             dst["job"] = {**moved, "brief": brief}
             place = 0
@@ -176,9 +183,12 @@ def carry_on(app: App, name: str, text: str = "") -> None:
 def compact(app: App, name: str) -> str:
     """Compact now, between jobs, or after its current job."""
     w = _member(app, name)
+    live = app.supervisor.agents().get(name) or {}
+    if not (command := live.get("compact", push.COMPACT)):
+        raise ValueError(f"{name} runs {live.get('agent') or 'an agent'} that has no compaction")
     if _status(app, w) == "idle" and not w["job"]:
-        supervisor(app, "prompt", name=name, text="/compact")
-        pool.mark(app.store, name, "compactedAt", pool.now())
+        supervisor(app, "prompt", name=name, text=command)
+        pool.mark(app.store, name, "compactedAt", pool.stamp())
         app.record("compact", name, f"asked from {app.home}, between jobs")
         return f"{name}: compacting now"
     pool.mark(app.store, name, "compactDue", True)
@@ -207,8 +217,7 @@ def clear(app: App, name: str) -> None:
         if job and (job.get("taken") or job.get("_dispatch")):
             job.pop("taken", None)
             job.pop("_dispatch", None)
-            job["await"] = True
-            job["brief"] = app.cleared(job) + job["brief"]
+            job["await"] = job["cleared"] = True
     if withdrawn:
         app.record("withdraw", name, "it went with the cleared session")
     push.advance(app, name)
@@ -252,11 +261,14 @@ def end(app: App, name: str) -> str:
     turn ends."""
     w = app.store.read().get(name)
     what = app.ending((w or {}).get("job"), name)
-    if not w["job"].get("taken"):
-        pool.drop_job(app.store, name)
-    else:
-        with app.store.changing() as p:
-            p[name]["job"]["ended"] = True
+    # under the push's lock for it, so no prompt of the job is on its way: one that reached its agent ends with its
+    # turn, acknowledged or not; one that did not goes back unsent
+    with push.LOCK.worker(name), app.store.changing() as p:
+        if job := pool.member(p, name)["job"]:
+            if _started(app, name, job):
+                job["ended"] = True
+            else:
+                p[name]["job"] = None
     app.record("end", name, what)
     push.advance(app, name)
     return f"{name}: {what} ended"
@@ -270,7 +282,7 @@ def drop(app: App, name: str) -> str:
         raise ValueError(f"{name} holds no job")
     job = w["job"]
     app.give_back(name, job)
-    with app.store.changing() as p:
+    with push.LOCK.worker(name), app.store.changing() as p:  # a prompt of the job on its way lands first: its turn is then told to stop
         m = p[name]
         m.update(job=None, waiting=None)
         m["question"] = None
