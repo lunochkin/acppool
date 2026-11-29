@@ -30,7 +30,7 @@ for line in sys.stdin:
         if text == "slow": slow = (m["id"], sid)
         elif text == "ask":
             asking = (m["id"], sid)
-            out({"id": 1000, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"title": "Run x"},
+            out({"id": 1000, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"toolCallId": "t9", "title": "Run x"},
                  "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Deny", "kind": "reject_once"}]}})
         else:
             out({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read a", "kind": "read", "status": "pending"}}})

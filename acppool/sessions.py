@@ -171,7 +171,7 @@ def _step(e: dict, at: str, calls: dict) -> dict | None:
     if k == "plan":
         return {"kind": "plan", "text": "", "at": at, "entries": e.get("entries") or []}
     if k == "tool":
-        calls[e["id"]] = {"kind": "tool", "at": at, "text": "", "name": e.get("name") or e.get("tool") or "tool",
+        calls[e["id"]] = {"kind": "tool", "id": e["id"], "at": at, "text": "", "name": e.get("name") or e.get("tool") or "tool",
                           "title": e.get("title") or "", "input": e.get("input"), "status": "running"}
         return calls[e["id"]]
     if k == "tool_done" and e.get("id") in calls:

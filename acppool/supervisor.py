@@ -338,8 +338,9 @@ class Agent:
         self.flush()
         p = msg["params"]
         opts = [{"id": o["optionId"], "name": o.get("name"), "kind": o.get("kind")} for o in p.get("options", [])]
-        self.permission = {"rpc": msg["id"], "tool": (p.get("toolCall") or {}).get("title"), "options": opts}
-        self.record("permission", tool=self.permission["tool"], options=opts)
+        call = p.get("toolCall") or {}  # the call it asks about: its id names it among the turn's tool calls
+        self.permission = {"rpc": msg["id"], "call": call.get("toolCallId"), "tool": call.get("title"), "options": opts}
+        self.record("permission", call=self.permission["call"], tool=self.permission["tool"], options=opts)
         self.set("asking")
 
     def exited(self, code: int | None) -> None:

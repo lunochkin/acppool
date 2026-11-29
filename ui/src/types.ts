@@ -7,7 +7,7 @@ export interface Job { kind: string; name: string; at: string; brief?: string; n
 export interface QPart { text: string; options: string[]; recommend: string | null }
 export interface Question { text: string; at: string; answer: string | null; options: string[]; recommend: string | null; parts?: QPart[] }
 // a permission the agent asks before a tool runs, and the choices its agent offers
-export interface Permission { tool: string | null; options: { id: string; name: string | null; kind: string | null }[] }
+export interface Permission { call?: string | null; tool: string | null; options: { id: string; name: string | null; kind: string | null }[] }  // call: the tool call it asks about
 // the agent as its supervisor keeps it: null once it is not running
 export interface Live {
   agent: string; cwd: string; session: string | null; state: "starting" | "idle" | "busy" | "asking" | "crashed" | "failed" | string;
@@ -22,6 +22,7 @@ export interface Worker {
 }
 // one step of a turn, as acppool.sessions.fold gives it
 export interface Step {
+  id?: string;  // a tool call's
   at: string; kind: "say" | "thought" | "tool" | "plan" | "user" | "sys" | string; text: string;
   name?: string; title?: string; input?: unknown; status?: "running" | "completed" | "failed" | string; output?: string;
   diffs?: { path: string | null; old: string; new: string }[]; entries?: { content: string; status?: string; priority?: string }[];

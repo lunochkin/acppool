@@ -14,7 +14,8 @@ import { pool, type PoolSetup } from "./setup.js";
 import { questionParts } from "./text.js";
 import { OneStep } from "./steps.js";
 import { Clock } from "./kit.js";
-import type { Step, Worker } from "./types.js";
+import { InlinePermission } from "./inline.js";
+import type { Permission, Step, Worker } from "./types.js";
 
 // a board's event as the thread carries it: its own fields beside these
 export interface BoardEvent { at: string; action: string }
@@ -46,16 +47,21 @@ type Part = Exclude<ThreadMessageLike["content"], string>[number];
 const json = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) ? x : { value: x ?? null }) as Record<string, never>;
 
 // a turn's steps as parts: its words, its thoughts, its tool calls (the step itself kept as the call's artifact), the rest as data
-function partsOf(steps: Step[], at: string): Part[] {
+function partsOf(steps: Step[], at: string, asks?: Permission | null): Part[] {
   return steps.map((s, i): Part => s.kind === "say" ? { type: "text", text: s.text }
     : s.kind === "thought" ? { type: "reasoning", text: s.text }
-    : s.kind === "tool" ? { type: "tool-call", toolCallId: `${at}-${i}`, toolName: s.name || "tool", args: json(s.input), argsText: JSON.stringify(s.input ?? {}),
-        result: s.status === "running" ? undefined : (s.output || "").trim() || "done", isError: s.status === "failed", artifact: s }
+    : s.kind === "tool" ? { type: "tool-call", toolCallId: s.id || `${at}-${i}`, toolName: s.name || "tool", args: json(s.input), argsText: JSON.stringify(s.input ?? {}),
+        result: s.status === "running" ? undefined : (s.output || "").trim() || "done", isError: s.status === "failed", artifact: s,
+        ...(asks?.call && s.id === asks.call ? { approval: approvalOf(asks) } : {}) }
     : { type: `data-${s.kind}`, data: s });
 }
 
+// a permission its agent asks, as assistant-ui's approval on the call it is about: the agent's own options
+const approvalOf = (p: Permission) => ({ id: p.call!, prompt: p.tool || undefined, display: "decision" as const,
+  options: p.options.map((o) => ({ id: o.id, kind: (o.kind || "").replace(/_/g, "-"), label: o.name || o.id })) });
+
 // the blocks as messages; yours: what the board's events say you sent (mine)
-export function messagesOf(blocks: Block[], running: boolean, mine: (ev: BoardEvent) => string | null, keyOf: (ev: BoardEvent) => string): ThreadMessageLike[] {
+export function messagesOf(blocks: Block[], running: boolean, mine: (ev: BoardEvent) => string | null, keyOf: (ev: BoardEvent) => string, asks?: Permission | null): ThreadMessageLike[] {
   const out: ThreadMessageLike[] = [];
   const event = (e: BoardEvent) => { const text = mine(e); out.push(text ? { role: "user", id: `e${keyOf(e)}`, content: text } : { role: "assistant", id: `e${keyOf(e)}`, content: [{ type: "data-event", data: e }] }); };
   const last = blocks.findLastIndex((b) => b.type === "turn");
@@ -68,7 +74,7 @@ export function messagesOf(blocks: Block[], running: boolean, mine: (ev: BoardEv
       if (b.brief) out.push({ role: "user", id: `b${b.at}`, content: [{ type: "data-brief", data: b }] });
       splitTurn(b).forEach((p, k, all) => {
         const tail = k === all.length - 1;
-        const content = [...partsOf(p.steps, `${b.at}-${k}`), ...(tail && b.final ? [{ type: "text", text: b.final } as Part] : [])];
+        const content = [...partsOf(p.steps, `${b.at}-${k}`, i === last ? asks : null), ...(tail && b.final ? [{ type: "text", text: b.final } as Part] : [])];
         if (content.length) out.push({ role: "assistant", id: `t${b.at}-${k}`, content, status: tail && live ? { type: "running" } : { type: "complete", reason: "stop" } });
         p.events.forEach(event);
       });
@@ -80,10 +86,15 @@ export function messagesOf(blocks: Block[], running: boolean, mine: (ev: BoardEv
 interface Drawing { renderEvent: (ev: BoardEvent) => ReactNode; renderJob?: (b: JobBlock) => ReactNode; cwd?: string }
 const Board = createContext<Drawing>({ renderEvent: () => null });
 
-const ToolCall = ({ artifact, toolName, argsText, result }: ToolCallMessagePartProps) => {
-  const { cwd } = useContext(Board);
+const ToolCall = ({ artifact, toolName, argsText, result, approval, respondToApproval }: ToolCallMessagePartProps) => {
+  const { cwd } = useContext(Board), [busy, setBusy] = useState(false);
   const step = (artifact as Step | undefined) ?? { at: "", kind: "tool", text: "", name: toolName, input: argsText, output: String(result ?? "") };
-  return <div className="my-1"><OneStep step={step} cwd={cwd} /></div>;
+  const waits = approval && approval.approved === undefined && !approval.optionId;
+  return <div className={cn("my-1", waits && "rounded-lg border border-asking/30 bg-asking/5 p-2")}><OneStep step={step} cwd={cwd} />
+    {waits && <div className="mt-1.5 grid gap-1.5"><span className="text-xs font-semibold text-asking">It asks your permission for this</span>
+      <span className="flex flex-wrap gap-1.5">{(approval.options || []).map((o) => <button key={o.id} type="button" disabled={busy}
+        className={cn("inline-flex h-7 items-center rounded-md px-2.5 text-xs disabled:opacity-50", o.kind.startsWith("reject") ? "border bg-card" : "bg-primary text-primary-foreground")}
+        onClick={() => { setBusy(true); void respondToApproval({ optionId: o.id }).finally(() => setBusy(false)); }}>{o.label || o.id}</button>)}</span></div>}</div>;
 };
 const EventPart = ({ data }: { data: BoardEvent }) => <>{useContext(Board).renderEvent(data)}</>;
 const JobPart = ({ data: b }: { data: JobBlock }) => {
@@ -175,6 +186,7 @@ export function WorkerThread(props: WorkerThreadProps) {
 
 function Thread({ name, w, blocks, cwd, renderEvent, renderJob, mine = yours, keyOf = eventKey, footer, composer, tools, sends, className }: WorkerThreadProps) {
   const p = pool(), running = !!w && ["working", "reading", "approve"].includes(w.status), asking = w?.status === "asking" && !!w.question;
+  const asks = w?.live?.permission, shown = asks?.call && (blocks || []).some((b) => b.type === "turn" && b.steps.some((s) => s.id === asks.call)) ? asks.call : null;
   const [plain, setPlain] = useState(false), [sending, setSending] = useState<string | null>(null);
   const deliver = async (text: string, how?: (t: string) => Promise<boolean>) => {
     setSending(text);
@@ -182,7 +194,8 @@ function Thread({ name, w, blocks, cwd, renderEvent, renderJob, mine = yours, ke
     finally { setSending(null); }
   };
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
-    messages: messagesOf(blocks || [], running, mine, keyOf), isRunning: running, convertMessage: (m) => m,
+    messages: messagesOf(blocks || [], running, mine, keyOf, asks), isRunning: running, convertMessage: (m) => m,
+    onRespondToToolApproval: async ({ optionId }) => { if (optionId) await p.act(name, "permit", optionId, `${name}: ${asks?.options.find((o) => o.id === optionId)?.name || optionId}`); },
     adapters: { attachments: attachments() },
     onNew: async (m: AppendMessage) => {
       const lines = (m.attachments || []).flatMap((a) => a.content.map((c) => c.type === "text" ? c.text : ""));
@@ -212,7 +225,7 @@ function Thread({ name, w, blocks, cwd, renderEvent, renderJob, mine = yours, ke
   const placeholder = asking ? (questionParts(w!.question!).options.length ? "Choose above, or write your own answer; with a choice, this is added as a note" : `Answer ${name}`)
     : running ? `Message ${name}: it reads it inside its running turn` : `Message ${name}`;
   const button = "inline-flex h-8 items-center gap-1 rounded-md px-3 text-sm";
-  return <Board.Provider value={{ renderEvent, renderJob, cwd }}><AssistantRuntimeProvider runtime={runtime}>
+  return <Board.Provider value={{ renderEvent, renderJob, cwd }}><InlinePermission.Provider value={shown}><AssistantRuntimeProvider runtime={runtime}>
     <ThreadPrimitive.Root className={className ?? "grid h-full min-h-0 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)_auto] bg-muted/30"}>
       <ThreadPrimitive.Viewport className="relative min-h-0 overflow-y-auto p-4">
         {!blocks ? <p className="text-sm text-muted-foreground">Reading its session…</p> : !blocks.length && <p className="text-sm text-muted-foreground">Nothing between you yet.</p>}
@@ -240,5 +253,5 @@ function Thread({ name, w, blocks, cwd, renderEvent, renderJob, mine = yours, ke
           {sends?.map((s, i) => <button key={i} type="button" title={s.title} className={cn(button, "h-7 border bg-card px-2.5 text-xs")} onClick={() => void sendAs(s)}>{s.label}</button>)}</div>}
       </ComposerPrimitive.Root>}
     </ThreadPrimitive.Root>
-  </AssistantRuntimeProvider></Board.Provider>;
+  </AssistantRuntimeProvider></InlinePermission.Provider></Board.Provider>;
 }

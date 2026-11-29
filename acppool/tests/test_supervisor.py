@@ -56,6 +56,7 @@ class Supervising(SupervisorCase):
         self.call("prompt", name="w", text="ask")
         self.state("asking")
         self.assertEqual([o["id"] for o in self.live()["w"]["permission"]["options"]], ["yes", "no"])
+        self.assertEqual(self.live()["w"]["permission"]["call"], "t9")  # the call it asks about, by its id
         with self.assertRaisesRegex(RuntimeError, "no option"):
             self.call("answer", name="w", option="maybe")
         self.call("answer", name="w", option="yes")

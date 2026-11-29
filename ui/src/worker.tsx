@@ -1,6 +1,8 @@
 // A worker's small pieces, wherever a board shows one: its state as a badge or a dot, how full its context is, and
 // what waits on you: a permission its agent asks, its job stopped or cleared, a run it waits on, an agent gone.
+import { useContext } from "react";
 import { pool, usePending } from "./setup.js";
+import { InlinePermission } from "./inline.js";
 import { dotOf, isFree, says, stateOf } from "./states.js";
 import { ago, stamp } from "./time.js";
 import { Callout, SmallButton, Warn } from "./kit.js";
@@ -48,8 +50,8 @@ export function CtxBar({ w, withButton, compact }: { w: Worker; withButton?: boo
 
 // a permission its agent asks before a tool runs: the choices its agent offers, one click each
 export function PermissionAsk({ w }: { w: Worker }) {
-  const p = pool(), busy = usePending(w.name, "permit"), perm = w.live?.permission;
-  if (!perm) return null;
+  const p = pool(), busy = usePending(w.name, "permit"), perm = w.live?.permission, inline = useContext(InlinePermission);
+  if (!perm || (perm.call && perm.call === inline)) return null;  // on its call's row in the thread already
   return <Callout tone="asking" className="grid gap-1.5 px-3 py-2 text-xs"><Warn strong>{w.name} asks your permission</Warn>
     <code className="line-clamp-3 font-mono text-xs whitespace-pre-wrap text-foreground/80">{perm.tool || "a tool"}</code>
     <span className="flex flex-wrap gap-1.5">{perm.options.map((o) => <SmallButton key={o.id} disabled={busy} variant={o.kind?.startsWith("reject") ? "outline" : "default"}
