@@ -146,7 +146,8 @@ def codex(command: list[str] | None = None, timeout: float = 20) -> dict[str, Li
             replies.put(line)
         replies.put(None)
 
-    threading.Thread(target=read, daemon=True).start()
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
     try:
         for msg in ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "acppool", "version": "0"}}},
                     {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}):
@@ -165,6 +166,12 @@ def codex(command: list[str] | None = None, timeout: float = 20) -> dict[str, Li
     finally:
         p.kill()
         p.wait()
+        reader.join(1)  # the pipe is at its end now
+        for pipe in (p.stdin, p.stdout):
+            try:
+                pipe.close()
+            except OSError:
+                pass
     return {}
 
 
