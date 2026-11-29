@@ -68,6 +68,9 @@ your app ──socket + files──▶ supervisor ──ACP──▶ agent adapt
 - **`needs`** lists what waits on the human (a question, a permission, a reply), each with a key to notify it once.
 - **`mcp`** is the agents' MCP server with the pool's own tools: `ask` the human, and `wait` on a background run.
   Add your app's tools beside them in the same server.
+- **`limits`** reads the plans' usage limits (the share of each window used, and when it resets) from where agents
+  report them: the supervisor's record of its Claude agents' turns, a saved Claude Code status line, and Codex's app
+  server. Each window's latest reading wins, and one that has reset is left out.
 - **`sessions`** cuts the event logs into sessions and turns, with each turn's tokens and cost; `client.steps` reads
   a log as one line per step.
 
