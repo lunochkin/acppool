@@ -11,10 +11,12 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))  # acppool itself, uninstalled
 
 from acppool import claude, supervisor  # noqa: E402
+from acppool.uploads import Uploads  # noqa: E402
 from acppool.tests.base import FAKE  # noqa: E402
 
 STATE = ROOT / ".board"
 DB = STATE / "pool.db"
+UPLOADS = Uploads(STATE / "uploads")  # files attached to messages on the web board, sent to the agent as images
 KINDS = {
     # npm install in examples/acp once. The worker leaves out your own Claude Code settings and CLAUDE.md, so it acts
     # the same on any machine, and may run commands and write files in its folder without asking.
@@ -30,7 +32,7 @@ def servers(name: str) -> list[dict]:
              "env": [{"name": k, "value": v} for k, v in env.items()]}]
 
 
-CONFIG = supervisor.Config.under(STATE, kinds=KINDS, servers=servers)
+CONFIG = supervisor.Config.under(STATE, kinds=KINDS, servers=servers, prompt=UPLOADS.prompt)
 
 if __name__ == "__main__":
     supervisor.main(CONFIG)

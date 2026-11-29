@@ -49,6 +49,16 @@ python3 examples/board.py
 Leave the board with Ctrl-D while ada works, start it again, and ada's turn is still running or done. The demo above
 is [`docs/demo.tape`](docs/demo.tape), recorded with [VHS](https://github.com/charmbracelet/vhs).
 
+The same board in the browser, drawn with acppool's components (Node.js needed to build the page):
+
+```sh
+(cd examples/web && npm install && npm run build)
+python3 examples/web/server.py            # http://localhost:8791
+```
+
+Write a task, give it to a worker with its button, and follow the worker's thread: its steps, its questions and the
+permissions it asks wait for you there.
+
 ## How it fits together
 
 ```
