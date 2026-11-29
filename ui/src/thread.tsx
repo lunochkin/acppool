@@ -3,10 +3,10 @@
 // each tool call a row of its own (opened, the step as Steps draws it); what you sent is yours; the board's events,
 // the jobs given and what befell the agent are data parts the board draws (renderEvent, renderJob). assistant-ui keeps
 // the scrolling, the running state and the composer: its files go up through the board's upload, its sends through act.
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   AssistantRuntimeProvider, AttachmentPrimitive, ComposerPrimitive, MessagePrimitive, ThreadPrimitive, useExternalStoreRuntime,
-  type AppendMessage, type AttachmentAdapter, type ThreadMessageLike, type ToolCallMessagePartProps,
+  type AppendMessage, type AttachmentAdapter, type ExternalThreadQueueAdapter, type ThreadMessageLike, type ToolCallMessagePartProps,
 } from "@assistant-ui/react";
 import { Paperclip, Square } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -136,7 +136,7 @@ const yours = (ev: BoardEvent) => { const x = ev as BoardEvent & { text?: string
 
 // what you typed for each worker and did not send: kept when you leave its page; and each open composer, by worker
 const drafts: Record<string, string> = {};
-const boxes = new Map<string, { getState(): { text: string }; reset(): Promise<void> }>();
+const boxes = new Map<string, { getState(): { text: string }; reset(): Promise<void>; setText(text: string): void }>();
 const keep = (name: string, text: string) => { if (text) drafts[name] = text; else delete drafts[name]; };
 
 // what is typed to a worker, taken out of its box: the note that goes with an option you choose, say
@@ -193,16 +193,26 @@ function Thread({ name, w, blocks, cwd, renderEvent, renderJob, mine = yours, ke
     try { return await (how ? how(text) : asking && !plain ? answerQuestion(name, w!.question!, text, `Answered ${name}`) : p.act(name, "message", text, `Sent to ${name}`)); }
     finally { setSending(null); }
   };
+  const send = async (m: AppendMessage) => {
+    const lines = (m.attachments || []).flatMap((a) => a.content.map((c) => c.type === "text" ? c.text : ""));
+    const text = [m.content.map((c) => c.type === "text" ? c.text : "").join("\n").trim(), ...lines].filter(Boolean).join("\n\n");
+    keep(name, "");
+    if (text && !(await deliver(text))) boxes.get(name)?.setText(text);  // not sent: back in the box
+  };
+  const sendRef = useRef(send);
+  useLayoutEffect(() => { sendRef.current = send; });
+  // the supervisor keeps a message sent mid-turn in the worker's inbox, so this queue only hands it on: the composer
+  // stays open while the agent works
+  const [queue] = useState<ExternalThreadQueueAdapter>(() => ({
+    items: [], steerItems: [], move() {}, edit() {}, remove() {},
+    enqueue: (m) => void sendRef.current(m), steer: (m) => void sendRef.current(m),
+  }));
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
+    queue,
     messages: messagesOf(blocks || [], running, mine, keyOf, asks), isRunning: running, convertMessage: (m) => m,
     onRespondToToolApproval: async ({ optionId }) => { if (optionId) await p.act(name, "permit", optionId, `${name}: ${asks?.options.find((o) => o.id === optionId)?.name || optionId}`); },
     adapters: { attachments: attachments() },
-    onNew: async (m: AppendMessage) => {
-      const lines = (m.attachments || []).flatMap((a) => a.content.map((c) => c.type === "text" ? c.text : ""));
-      const text = [m.content.map((c) => c.type === "text" ? c.text : "").join("\n").trim(), ...lines].filter(Boolean).join("\n\n");
-      keep(name, "");
-      if (text && !(await deliver(text))) runtime.thread.composer.setText(text);  // not sent: back in the box
-    },
+    onNew: send,
     onCancel: async () => { await p.act(name, "interrupt", "", `${name} stopped and held`); },
   });
   useEffect(() => {
