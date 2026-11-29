@@ -38,7 +38,9 @@ async function seed() {
   await call("/api/act", { worker: b, action: "give", arg: JSON.stringify({ name: done.id }) });
   const worker = async () => (await call("/api/state")).workers.find((w) => w.name === b);
   await until(async () => !!(await worker()).live?.permission, "the seeded job to ask");
-  await call("/api/act", { worker: b, action: "permit", arg: "allow" });
+  const allow = (await worker()).live.permission.options.find((option) => option.kind === "allow_once");
+  if (!allow) throw new Error("the demo worker did not offer one-time approval");
+  await call("/api/act", { worker: b, action: "permit", arg: allow.id });
   await until(async () => (await call("/api/state")).tasks.find((t) => t.id === done.id).state === "done", "the seeded job to be done");
 }
 
