@@ -8,6 +8,7 @@ the agents' file names. The app runs it with its `Config`: `main(config)`.
 """
 
 import asyncio
+import builtins
 from contextlib import contextmanager
 import datetime
 import json
@@ -18,7 +19,7 @@ import uuid
 import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 PROTOCOL = 1
 OUTPUT, DIFF, DIFFS = 6000, 20000, 4  # characters of a tool's output, of each side of a diff, and diffs per call, kept in the log
@@ -49,6 +50,7 @@ class Kind:
     chrome: bool = False  # whether it runs Claude in Chrome
     rate: Callable[[dict], tuple[str, dict] | None] | None = None  # a usage update's rate-limit report: its window and what it says
     options: dict[str, str] = dataclasses.field(default_factory=dict)  # session config options set on each session it opens
+    compact: str | None = None  # the prompt that compacts a session's context, "/compact" say; none: it is never compacted
 
 
 @dataclass
@@ -98,6 +100,20 @@ def now() -> str:
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def private(path, flags: int) -> int:
+    """An `open` opener: a file the supervisor makes is its user's alone, as its socket is."""
+    return os.open(path, flags, 0o600)
+
+
+def keep(path: Path, data) -> None:
+    """A state file written whole, in one step, and private: prompts, tool output and the agents' environments are in them."""
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", opener=private) as f:
+        os.fchmod(f.fileno(), 0o600)  # a .tmp left by an earlier version keeps its mode otherwise
+        f.write(json.dumps(data, indent=1))
+    tmp.replace(path)
+
+
 class Gone(Exception):
     """The adapter process ended."""
 
@@ -113,7 +129,7 @@ class Connection:
 
     async def open(self, cmd: list[str], cwd: str, env: dict, stderr: Path) -> None:
         stderr.parent.mkdir(parents=True, exist_ok=True)
-        with stderr.open("ab") as err:
+        with open(stderr, "ab", opener=private) as err:
             self.proc = await asyncio.create_subprocess_exec(
                 *cmd, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=err, limit=64 * 1024 * 1024, start_new_session=True)
@@ -121,26 +137,46 @@ class Connection:
 
     async def read(self) -> None:
         try:
-            while line := await self.proc.stdout.readline():
+            while True:
+                try:
+                    line = await self.proc.stdout.readline()
+                except ValueError:  # a line past the limit: what it held is lost, a turn's end perhaps
+                    break
+                if not line:
+                    break
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if "method" not in msg:
-                    fut = self.pending.pop(msg.get("id"), None)
-                    if fut and not fut.done():
-                        fut.set_result(msg)
-                elif "id" in msg:
-                    spawn(self.on_request(msg))
-                else:
-                    self.on_notify(msg)
+                try:
+                    self.took(msg)
+                except Exception as e:  # one message it cannot take is dropped, and the reading goes on
+                    print(f"{now()} an adapter's message dropped: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         finally:
             for fut in self.pending.values():
                 if not fut.done():
                     fut.set_exception(Gone())
             self.pending.clear()
+            if self.proc.returncode is None:  # nobody reads it now: ended, so the agent restarts and is not left busy
+                try:
+                    self.proc.kill()
+                except ProcessLookupError:
+                    pass
             await self.proc.wait()
             self.on_exit(self.proc.returncode)
+
+    def took(self, msg) -> None:
+        if not isinstance(msg, dict):
+            return
+        if "method" not in msg:
+            mid = msg.get("id")
+            fut = self.pending.pop(mid, None) if isinstance(mid, int) else None
+            if fut and not fut.done():
+                fut.set_result(msg)
+        elif "id" in msg:
+            spawn(self.on_request(msg))
+        else:
+            self.on_notify(msg)
 
     async def send(self, msg: dict) -> None:
         if self.proc is None or self.proc.returncode is not None or self.proc.stdin.is_closing():
@@ -159,12 +195,15 @@ class Connection:
         return msg.get("result") or {}
 
     async def close(self) -> None:
-        if self.proc is not None and self.proc.returncode is None:
+        if self.proc is None:
+            return
+        if self.proc.returncode is None:
             self.proc.terminate()
             try:
                 await asyncio.wait_for(self.proc.wait(), 5)
             except asyncio.TimeoutError:
                 self.proc.kill()
+        await asyncio.wait({self.reader}, timeout=2)  # its exit seen before the caller goes on; a child may hold the pipe open
 
 
 class Agent:
@@ -173,9 +212,10 @@ class Agent:
         self.sup, self.name, self.kind, self.cwd, self.env = sup, name, kind, cwd, env or {}
         self.dirs = dirs or []  # folders beyond its own it may work in
         self.chrome = chrome  # Claude in Chrome: the person's own browser, so only when asked for
-        self.session, self.state, self.since, self.error = session, "starting", now(), None
+        self.session, self.state, self.since = session, "starting", now()
+        self.error: str | None = None
         self.permissions: dict[str, dict] = {}
-        self.dispatches: set[str] | None = None
+        self.dispatches: builtins.set[str] | None = None
         self.target_session: str | None = None
         self.switching = False  # hold the reservation even if the adapter crashes and changes state
         self.restart_task: asyncio.Task | None = None
@@ -184,17 +224,26 @@ class Agent:
         self.loading = False  # a load replays the session's history: none of it is logged again
         self.usage: dict = {}
         self.spent: float | None = None  # the session's cost so far, as the adapter last reported it; unknown after a resume
-        self.conn: Connection | None = None
-        self.text = {"message": [], "thought": []}
-        self.calls: dict[str, dict] = {}
+        self.adapter: Connection | None = None
+        self.text: dict[str, list[str]] = {"message": [], "thought": []}
+        self.calls: dict[str | None, dict] = {}
         self.stopping, self.failures = False, 0
-        self.last = {"began": None, "stop": None}  # its latest turn: when it began and how it ended (None while it runs)
+        self.last: dict[str, Any] = {"began": None, "stop": None}  # its latest turn: when it began and how it ended (None while it runs)
 
     def public(self) -> dict:
         permission = next(iter(self.permissions.values()), None)
-        return {"agent": self.kind, "cwd": self.cwd, "env": self.env, "dirs": self.dirs, "session": self.session, "state": self.state,
-                "chrome": self.chrome, "since": self.since, "error": self.error, "usage": self.usage, "turn": self.last,
+        kind = self.config.kinds.get(self.kind)  # none: an agent kept from a configuration that had its kind
+        return {"agent": self.kind, "cwd": self.cwd, "dirs": self.dirs, "session": self.session, "state": self.state,
+                "chrome": self.chrome, "compact": kind and kind.compact, "since": self.since, "error": self.error,
+                "usage": self.usage, "turn": self.last,
                 "permission": permission and {k: v for k, v in permission.items() if k != "rpc"}}
+
+    @property
+    def conn(self) -> Connection:
+        """Its adapter's connection; Gone while it has none."""
+        if self.adapter is None:
+            raise Gone()
+        return self.adapter
 
     def set(self, state: str, error: str | None = None) -> None:
         self.state, self.since, self.error = state, now(), error
@@ -206,7 +255,7 @@ class Agent:
 
     def record(self, kind: str, **data) -> None:
         self.config.logs.mkdir(parents=True, exist_ok=True)
-        with (self.config.logs / f"{self.name}.jsonl").open("a") as f:
+        with open(self.config.logs / f"{self.name}.jsonl", "a", opener=private) as f:
             f.write(json.dumps({"at": now(), "kind": kind, **data}) + "\n")
 
     def flush(self) -> None:
@@ -217,7 +266,7 @@ class Agent:
 
     async def open(self, resume: bool) -> None:
         self.set("starting")
-        self.conn = Connection(self.notified, self.requested, self.exited)
+        self.adapter = Connection(self.notified, self.requested, self.exited)
         env = self.config.env(self.name, {**os.environ, **self.env})
         await self.conn.open(self.config.kinds[self.kind].command(), self.cwd, env, self.config.logs / f"{self.name}.stderr")
         init = await self.conn.call("initialize", {"protocolVersion": PROTOCOL, "clientCapabilities": {
@@ -280,7 +329,7 @@ class Agent:
     def setup(self) -> dict:
         """A session's folder, the app's MCP servers for this agent, and its kind's _meta."""
         servers = self.config.servers(self.name)
-        out = {"cwd": self.cwd, "mcpServers": servers}
+        out: dict[str, Any] = {"cwd": self.cwd, "mcpServers": servers}
         if self.dirs:
             out["additionalDirectories"] = self.dirs
         if meta := self.config.kinds[self.kind].meta:
@@ -377,13 +426,13 @@ class Agent:
             await self.open(resume=True)
         except Exception as e:
             self.set("failed", str(e))
-            if self.conn:
-                await self.conn.close()  # a half-opened adapter would outlive the supervisor: its own process group
+            if self.adapter:
+                await self.adapter.close()  # a half-opened adapter would outlive the supervisor: its own process group
 
-    def accepted_dispatches(self) -> set[str]:
+    def accepted_dispatches(self) -> builtins.set[str]:  # in this class, set alone is the method
         """Restore prompt receipts from the event log once, including after a supervisor restart."""
         if self.dispatches is None:
-            accepted = set()
+            accepted: builtins.set[str] = set()
             path = self.config.logs / f"{self.name}.jsonl"
             if path.exists():
                 with path.open("rb") as log:
@@ -563,26 +612,31 @@ class Agent:
         if on == self.chrome:
             return {}
         self.chrome = on
-        self.stopping = True
-        await self.conn.close()
-        await asyncio.gather(self.conn.reader, return_exceptions=True)  # its exit seen while stopping, not as a crash
-        self.stopping = False
-        self.record("chrome", on=on)
-        await self.sup.opened(self, resume=True)
-        if self.state == "failed":  # back as it was, so a flag it cannot start with leaves it working
-            error, self.chrome, self.stopping = self.error, not on, False
-            self.record("chrome", on=not on, undone=error)
+        self.switching = True  # between its adapters it takes no command: a prompt would be accepted and never run
+        try:
+            self.stopping = True
+            self.set("starting")
+            await self.conn.close()
+            await asyncio.gather(self.conn.reader, return_exceptions=True)  # its exit seen while stopping, not as a crash
+            self.stopping = False
+            self.record("chrome", on=on)
             await self.sup.opened(self, resume=True)
-            raise RuntimeError(f"it could not start with Claude in Chrome {'on' if on else 'off'}: {error}")
-        return {}
+            if self.state == "failed":  # back as it was, so a flag it cannot start with leaves it working
+                error, self.chrome, self.stopping = self.error, not on, False
+                self.record("chrome", on=not on, undone=error)
+                await self.sup.opened(self, resume=True)
+                raise RuntimeError(f"it could not start with Claude in Chrome {'on' if on else 'off'}: {error}")
+            return {}
+        finally:
+            self.switching = False
 
     async def stop(self) -> None:
         self.stopping = True
         if self.restart_task and not self.restart_task.done():
             self.restart_task.cancel()
             await asyncio.gather(self.restart_task, return_exceptions=True)
-        if self.conn:
-            await self.conn.close()
+        if self.adapter:
+            await self.adapter.close()
 
 
 class Supervisor:
@@ -590,20 +644,18 @@ class Supervisor:
         self.config = config
         self.agents: dict[str, Agent] = {}
         self.rates: dict[str, dict] = {}
+        self.clients: set[asyncio.StreamWriter] = set()
 
     def save(self) -> None:
-        tmp = self.config.agents.with_suffix(".tmp")
-        tmp.write_text(json.dumps({n: a.public() for n, a in self.agents.items()}, indent=1))
-        tmp.replace(self.config.agents)
+        # env is kept for the next start only: it may hold secrets, so status and `client.agents` leave it out
+        keep(self.config.agents, {n: {**a.public(), "env": a.env} for n, a in self.agents.items()})
 
     def rate(self, window: str, info: dict) -> None:
         """A rate-limit report from a turn, kept by its window for the app's usage forecast."""
         if not self.config.rates:
             return
         self.rates[window] = {**info, "at": now()}
-        tmp = self.config.rates.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.rates, indent=1))
-        tmp.replace(self.config.rates)
+        keep(self.config.rates, self.rates)
 
     async def resume_all(self) -> None:
         try:
@@ -634,7 +686,7 @@ class Supervisor:
             await agent.stop()
 
     async def handle(self, req: dict, on_reserved=None) -> dict:
-        op, name = req.get("op"), req.get("name")
+        op, name = req.get("op"), req.get("name") or ""
         if op == "status":
             return {"agents": {n: a.public() for n, a in self.agents.items()}}
         if op == "start":
@@ -645,18 +697,18 @@ class Supervisor:
                 raise RuntimeError(f"unknown agent {kind}")
             if not Path(req.get("cwd") or "").is_dir():
                 raise RuntimeError(f"no folder {req.get('cwd')}")
-            agent = self.agents[name] = Agent(self, name, kind, req["cwd"], req.get("env"), dirs=req.get("dirs"))
-            await self.opened(agent, resume=False)
-            if agent.state == "failed":
+            new = self.agents[name] = Agent(self, name, kind, req["cwd"], req.get("env"), dirs=req.get("dirs"))
+            await self.opened(new, resume=False)
+            if new.state == "failed":
                 del self.agents[name]
                 self.save()
-                raise RuntimeError(agent.error)
-            return {"session": agent.session}
-        agent = self.agents.get(name)
-        if not agent:
+                raise RuntimeError(new.error)
+            return {"session": new.session}
+        if name not in self.agents:
             raise RuntimeError(f"no agent {name}")
+        agent = self.agents[name]
         if agent.switching:
-            raise RuntimeError(f"{name} is switching sessions")
+            raise RuntimeError(f"{name} is switching sessions or restarting its adapter")
         if op == "stop":
             await agent.stop()
             agent.record("stopped")
@@ -697,6 +749,7 @@ class Supervisor:
             if not line or json.loads(line) != {"commit": True}:
                 raise RuntimeError("reset reservation released")
 
+        self.clients.add(writer)
         try:
             while line := await reader.readline():
                 try:
@@ -709,6 +762,7 @@ class Supervisor:
         except ConnectionError:
             pass  # a disconnected reset client releases its reservation in reset()
         finally:
+            self.clients.discard(writer)
             writer.close()
 
     async def serve(self, path: Path | None = None, stop: asyncio.Event | None = None) -> None:
@@ -723,15 +777,23 @@ class Supervisor:
             path.unlink(missing_ok=True)
         server = await asyncio.start_unix_server(self.client, str(path))
         os.chmod(path, 0o600)  # only this user drives the agents
+        self.config.logs.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.config.logs, 0o700)  # and only this user reads what they did, logs of an earlier version included
         await self.resume_all()
         if stop is None:
             stop = asyncio.Event()
             for sig in (signal.SIGTERM, signal.SIGINT):
                 asyncio.get_running_loop().add_signal_handler(sig, stop.set)
-        async with server:
-            await stop.wait()
+        await stop.wait()
+        server.close()  # no new client; one still connected must not keep the agents running
         for agent in self.agents.values():
             await agent.stop()  # agents.json keeps them: the next start resumes each
+        for writer in list(self.clients):
+            writer.close()
+        try:
+            await asyncio.wait_for(server.wait_closed(), 5)
+        except asyncio.TimeoutError:
+            pass
         path.unlink(missing_ok=True)
 
 

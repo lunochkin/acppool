@@ -29,7 +29,8 @@ def rate(update: dict) -> tuple[str, dict] | None:
 def claude(command: Callable[[], list[str]], options: dict | None = None) -> Kind:
     """The kind, run by the adapter's command line: the app knows where it installed it. `options` are Agent SDK
     options for every session."""
-    return Kind(command=command, steer=STEER, meta=lambda agent, servers: meta(agent, servers, options), chrome=True, rate=rate)
+    return Kind(command=command, steer=STEER, meta=lambda agent, servers: meta(agent, servers, options), chrome=True, rate=rate,
+                compact="/compact")
 
 
 def installed(folder: Path, var: str = "ACPPOOL_NODE", options: dict | None = None) -> Kind:

@@ -28,8 +28,11 @@ def call(path: Path, op: str, timeout: float = 180, *, before_reset: Callable[[]
     s.settimeout(timeout)
     try:
         s.connect(str(path))
-    except (FileNotFoundError, ConnectionRefusedError):
-        raise RuntimeError("the agents' supervisor is not running") from None
+    except OSError as e:
+        s.close()
+        if isinstance(e, (FileNotFoundError, ConnectionRefusedError)):
+            raise RuntimeError("the agents' supervisor is not running") from None
+        raise
     with s, s.makefile("rwb") as f:
         f.write((json.dumps({"op": "reserved_reset" if before_reset is not None else op, **args}) + "\n").encode())
         f.flush()
@@ -48,10 +51,13 @@ def call(path: Path, op: str, timeout: float = 180, *, before_reset: Callable[[]
 
 
 def agents(path: Path) -> dict[str, dict]:
+    """The agents as the supervisor's status gives them. The file also keeps each one's environment, for the
+    supervisor's next start; it may hold secrets, so it is left out here, where an app passes the record on to its page."""
     try:
-        return json.loads(path.read_text())
+        known = json.loads(path.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
+    return {name: {k: v for k, v in a.items() if k != "env"} for name, a in known.items()}
 
 
 def events(logs: Path, name: str, offset: int = 0) -> tuple[list[dict], int]:

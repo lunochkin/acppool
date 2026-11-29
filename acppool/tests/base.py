@@ -40,7 +40,14 @@ class SupervisorCase(unittest.TestCase):
         self.thread = threading.Thread(target=self.loop.run_until_complete,
                                        args=(supervisor.Supervisor(self.config).serve(self.sock, self.stop),), daemon=True)
         self.thread.start()
-        self.until(self.sock.exists)
+        self.until(self.answers)
+
+    def answers(self) -> bool:
+        """Whether the supervisor takes commands: its socket's file is there a moment before it listens."""
+        try:
+            return bool(self.call("status"))
+        except (RuntimeError, OSError):
+            return False
 
     def halt(self):
         self.loop.call_soon_threadsafe(self.stop.set)

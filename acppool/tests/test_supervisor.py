@@ -351,3 +351,80 @@ class Supervising(SupervisorCase):
 
     def test_the_socket_is_the_users_alone(self):
         self.assertEqual(self.sock.stat().st_mode & 0o777, 0o600)
+
+    def test_what_it_writes_is_the_users_alone_and_an_agents_environment_stays_with_it(self):
+        self.call("start", name="e", agent="fake", cwd=self.dir.name, env={"TOKEN": "secret"})
+        self.call("prompt", name="e", text="hi")
+        self.until(lambda: self.live()["e"]["state"] == "idle")
+        logs = self.config.logs
+        for f in (self.config.agents, logs / "e.jsonl", logs / "e.stderr"):
+            self.assertEqual(f.stat().st_mode & 0o777, 0o600, f.name)
+        self.assertEqual(logs.stat().st_mode & 0o777, 0o700)
+        self.assertNotIn("env", self.live()["e"])
+        self.assertNotIn("env", self.call("status")["agents"]["e"])
+        self.halt()
+        self.serve()  # kept in its file all the same: the agent starts again with it
+        self.until(lambda: self.live()["e"]["state"] == "idle")
+        self.assertEqual(json.loads(self.config.agents.read_text())["e"]["env"], {"TOKEN": "secret"})
+
+    def test_a_message_it_cannot_take_is_dropped_and_the_turn_goes_on(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.call("prompt", name="w", text="odd")
+            self.until(lambda: (self.live()["w"].get("turn") or {}).get("stop") == "end_turn")
+        self.state("idle")
+        self.assertIn("an adapter's message dropped", said.getvalue())
+        self.assertIn("echo:odd", [e.get("text") for e in self.log()])
+
+    def test_between_its_adapters_an_agent_takes_no_prompt(self):
+        import asyncio
+        import dataclasses
+        import sys
+        from pathlib import Path
+        from acppool.tests.base import FAKE
+        folder = Path(self.dir.name) / "own"
+        folder.mkdir()
+        kind = supervisor.Kind(command=lambda: [sys.executable, str(FAKE)], chrome=True, compact="/squash")
+        config = dataclasses.replace(supervisor.Config.under(folder), kinds={"fake": kind})
+        self.assertIsNone(self.live()["w"]["compact"])
+
+        async def scenario():
+            sup = supervisor.Supervisor(config)
+            await sup.handle({"op": "start", "name": "c", "agent": "fake", "cwd": self.dir.name})
+            agent = sup.agents["c"]
+            self.assertEqual(agent.public()["compact"], "/squash")
+            close = agent.conn.close
+
+            async def slowly():
+                await asyncio.sleep(0.2)
+                await close()
+
+            agent.conn.close = slowly
+            restarting = asyncio.create_task(sup.handle({"op": "chrome", "name": "c", "on": True}))
+            await asyncio.sleep(0.05)
+            with self.assertRaisesRegex(RuntimeError, "restarting its adapter"):
+                await sup.handle({"op": "prompt", "name": "c", "text": "hi", "dispatch": "d1"})
+            await restarting
+            self.assertEqual((agent.state, agent.chrome), ("idle", True))
+            await sup.handle({"op": "prompt", "name": "c", "text": "hi", "dispatch": "d1"})  # refused, so not taken: it runs now
+            for _ in range(300):
+                if agent.state == "idle":
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(agent.last["stop"], "end_turn")
+            await agent.stop()
+
+        asyncio.run(scenario())
+
+    def test_a_client_still_connected_does_not_hold_its_shutdown(self):
+        import socket
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(str(self.sock))
+            s.sendall(b'{"op":"status"}\n')
+            self.assertTrue(s.recv(65536))  # served, then left open, saying nothing
+            self.loop.call_soon_threadsafe(self.stop.set)
+            self.thread.join(4)
+            self.assertFalse(self.thread.is_alive())
+        self.loop.close()
+        self.serve()
