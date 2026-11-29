@@ -13,6 +13,8 @@ own source and builds it with the rest.
 - **React, Vite and Tailwind v4, with shadcn/ui** of either flavour (Radix or Base UI): `button` and `input`
   under `@/components/ui`, `cn` in `@/lib/utils`, `class-variance-authority` and `lucide-react`. The trace and the
   code block a turn's steps are drawn on come with these components (`src/prims`), and so do their menu and folds.
+- **[assistant-ui](https://www.assistant-ui.com)** (`npm install @assistant-ui/react`) for a worker's thread: its
+  scrolling, running state and composer are assistant-ui's.
 - **Its colours** as Tailwind colours: `doing` (working, all is well), `asking` (it needs you), `queued` (it waits),
   `warn` and `warn-ink`, `ready` (your turn) and `blocked` (away).
 - **The link**, kept as a link so the files resolve `react` and `@/` from the board:
@@ -47,6 +49,7 @@ Then draw them anywhere: `<GiveButton kind="issue" name="#42" />`, `<StateBadge 
 `<PermissionAsk w={w} />`, `<Steps steps={turn.steps} />`. A board with its own suggestions or its own give menu
 passes `candidates` and `onMenu` to `GiveButton`.
 
-A worker's page is its `<Timeline>`, over the blocks `acppool.sessions.blocks` makes of its session and the board's
-own events, then `<NeedsYou w={w} />`; the board draws its events (`renderEvent`) and keeps its own composer and
-frame. `<NeedRow>` is one worker in a list of what waits on you.
+A worker's page is its `<WorkerThread>`, over the blocks `acppool.sessions.blocks` makes of its session and the
+board's own events: each turn's steps as assistant-ui's message parts, each tool call a row of its own, the board's
+events drawn by the board (`renderEvent`), `<NeedsYou w={w} />` at its end (`footer`). The board may keep its own
+composer (`composer`). `<NeedRow>` is one worker in a list of what waits on you.

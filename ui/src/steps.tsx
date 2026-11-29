@@ -76,3 +76,6 @@ function Item({ x, cwd }: { x: Step; cwd?: string }) {
 // a turn's steps, on the Trace
 export const Steps = ({ steps, cwd }: { steps: Step[]; cwd?: string }) =>
   <Trace className="gap-2.5">{steps.map((x, i) => <Item key={`${x.at}-${i}`} x={x} cwd={cwd} />)}</Trace>;
+
+// one step alone, on the Trace: a tool call drawn where a thread lists each call by itself
+export const OneStep = ({ step, cwd }: { step: Step; cwd?: string }) => <Trace><Item x={step} cwd={cwd} /></Trace>;
