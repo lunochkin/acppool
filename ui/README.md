@@ -1,0 +1,47 @@
+# acppool/ui
+
+React components for a board's workers, taken from the board they were first written for: a worker's state as a
+badge or a dot, how full its context is, a turn's steps, a question with lettered options, a permission its agent
+asks, a job stopped or cleared, a run it waits on, and the **Give to \<worker\>** button for any piece of the
+board's work.
+
+They are TypeScript source with no build of their own and no package to install. A board links `ui/src` into its
+own source and builds it with the rest.
+
+## What a board needs
+
+- **React, Vite and Tailwind v4, with shadcn/ui** under `@/components/ui`: `button`, `checkbox`, `input`,
+  `popover`, `trace` and `code-block`, plus `cn` in `@/lib/utils` and a `useHighlightedCode(code, lang)` hook in
+  `@/hooks/use-highlighted-code`; and `lucide-react`.
+- **Its colours** as Tailwind colours: `doing` (working, all is well), `asking` (it needs you), `queued` (it waits),
+  `warn` and `warn-ink`, `ready` (your turn) and `blocked` (away).
+- **The link**, kept as a link so the files resolve `react` and `@/` from the board:
+
+  ```sh
+  ln -s ../../acppool/ui/src ui/acppool     # from the board, to wherever acppool is
+  ```
+
+  `resolve.preserveSymlinks: true` in `vite.config.ts`, `"preserveSymlinks": true` in `tsconfig.json`, and
+  `@source "./acppool";` in its CSS, so Tailwind sees their classes.
+
+## Setting it up
+
+Once, before anything draws:
+
+```tsx
+import { setupPool } from "./acppool/index.js";
+
+setupPool({
+  act: (worker, action, arg, msg) => postToMyBoard(worker, action, arg, msg),  // your route to acppool.control
+  usePending: (worker, action) => useMyPending(worker, action),               // a hook
+  workers: () => myState().pool,                                              // acppool.pool.workers, with each agent as `live`
+  md: (text) => <Markdown>{text}</Markdown>,                                  // optional; plain text without
+});
+```
+
+`give` (how a piece of work goes to a worker, `act(worker, "give", item)` by default), `inline`, `rich`,
+`jobTitle`, `hue`, `autoCompact` and `states` (your own states, or the pool's in your words) are optional.
+
+Then draw them anywhere: `<GiveButton kind="issue" name="#42" />`, `<StateBadge st={w.status} />`,
+`<PermissionAsk w={w} />`, `<Steps steps={turn.steps} />`. A board with its own suggestions or its own give menu
+passes `candidates` and `onMenu` to `GiveButton`.

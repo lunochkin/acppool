@@ -105,6 +105,13 @@ name. The hooks you are likely to want are `brief`, `job_over`, `judge` (take, k
 turn), `run_of` (jobs of one run share a session), `preamble` (standing instructions) and `record` (your activity
 log). [`examples/`](examples) has a complete board and its supervisor.
 
+## A board's worker screen
+
+[`ui/`](ui) has React components for a board's workers: their states, a turn's steps, the questions and
+permissions that wait on you, and a **Give to \<worker\>** button for any piece of the board's work. They are source
+to link into a board built with Vite, Tailwind and shadcn/ui, not a package; the board says how an action reaches
+it.
+
 ## Agents
 
 | Kind | Adapter | Steering mid-turn | After a restart | Notes |
