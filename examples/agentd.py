@@ -4,17 +4,18 @@ wait) given to every session. The board starts it when none answers; it outlives
     python3 examples/agentd.py
 """
 
+import os
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))  # acppool itself, uninstalled
 
-from acppool import claude, supervisor  # noqa: E402
-from acppool.uploads import Uploads  # noqa: E402
-from acppool.tests.base import FAKE  # noqa: E402
+from acppool import claude, supervisor
+from acppool.tests.base import FAKE
+from acppool.uploads import Uploads
 
-STATE = ROOT / ".board"
+STATE = Path(os.environ.get("ACPPOOL_EXAMPLE_STATE") or ROOT / ".board")  # another folder: another board, beside this one
 DB = STATE / "pool.db"
 UPLOADS = Uploads(STATE / "uploads")  # files attached to messages on the web board, sent to the agent as images
 KINDS = {
@@ -22,6 +23,7 @@ KINDS = {
     # the same on any machine, and may run commands and write files in its folder without asking.
     "claude": claude.installed(ROOT / "acp", options={"settingSources": ["project"], "allowedTools": ["Bash", "Write", "Edit"]}),
     "fake": supervisor.Kind(command=lambda: [sys.executable, str(FAKE)], steer="_session/steering"),  # echoes; no setup
+    "demo": supervisor.Kind(command=lambda: [sys.executable, str(ROOT / "demo_agent.py")]),  # plays a short scripted job, for demos
 }
 
 

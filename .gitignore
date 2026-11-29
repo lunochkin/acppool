@@ -2,6 +2,7 @@ __pycache__/
 *.egg-info/
 dist/
 .venv/
-examples/.board/
+examples/.board*/
 examples/acp/node_modules/
 examples/acp/package-lock.json
+docs/node_modules/

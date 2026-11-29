@@ -115,7 +115,7 @@ function AddWorker({ done }: { done: (name: string) => void }) {
   if (!opened) return <Button size="sm" variant="outline" className="h-8 shrink-0 bg-card" onClick={() => setOpened(true)}><Plus />Add a worker</Button>;
   return <form onSubmit={join} className="flex shrink-0 items-center gap-1.5 rounded-md border bg-card p-1">
     <select value={kind} onChange={(e) => setKind(e.target.value)} aria-label="Its agent" className="h-7 rounded border-0 bg-transparent text-sm outline-none">
-      <option value="fake">Fake agent (echoes)</option><option value="claude">Claude Code</option></select>
+      <option value="fake">Fake agent (echoes)</option><option value="demo">Demo agent (a scripted job)</option><option value="claude">Claude Code</option></select>
     <Input value={folder} onChange={(e) => setFolder(e.target.value)} aria-label="The folder it works in" title="The folder it works in" className="h-7 w-28" />
     <Button size="sm" className="h-7">Start it</Button>
     <button type="button" onClick={() => setOpened(false)} aria-label="Cancel" className="p-1 text-muted-foreground hover:text-foreground"><X className="size-3.5" /></button>

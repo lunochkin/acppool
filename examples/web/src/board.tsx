@@ -1,6 +1,6 @@
 // The board's side of acppool's components: its state, polled from server.py, and setupPool with its routes, so a
 // component's action (give, answer, permit, ...) reaches acppool.control there.
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { setupPool, type Job, type Worker } from "./acppool/index.js";
 
 // a task, and where it stands: open, queued or worked on by a worker now, done by the one it was last given to, or taken back
@@ -44,6 +44,13 @@ async function act(worker: string, action: string, arg = "", msg?: string): Prom
   } finally { mark(`${worker}|${action}`, -1); }
 }
 
+// an agent's text, lightly: paragraphs, **bold** and `code`; enough for a demo, a real board brings its own markdown
+function inline(text: string): ReactNode[] {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, i) =>
+    part.startsWith("**") ? <b key={i}>{part.slice(2, -2)}</b> : part.startsWith("`") ? <code key={i} className="rounded bg-muted px-1 font-mono text-[0.9em]">{part.slice(1, -1)}</code> : part);
+}
+const Md = ({ text }: { text: string }) => <div className="grid gap-2">{text.trim().split(/\n\s*\n/).map((para, i) => <p key={i} className="whitespace-pre-wrap">{inline(para)}</p>)}</div>;
+
 const title = (j: Job) => state.tasks.find((t) => t.id === j.name)?.title || j.name;
 
 setupPool({
@@ -51,7 +58,8 @@ setupPool({
   usePending: (worker, action) => useSyncExternalStore((f) => { subs.add(f); return () => subs.delete(f); }, () => (busy[`${worker}|${action}`] || 0) > 0),
   workers: () => state.workers,
   jobTitle: title,
-  md: (t) => <div className="whitespace-pre-wrap">{t}</div>,
+  md: (t) => <Md text={t} />,
+  inline: (t) => <>{inline(t)}</>,
   // a file attached to a message: kept by the board, its link in the message sends it to the agent as an image
   upload: async (file) => {
     const data = await new Promise<string>((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = no; r.readAsDataURL(file); });

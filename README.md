@@ -5,7 +5,7 @@ Goose or any other [ACP](https://agentclientprotocol.com) agent) for an app that
 tickets, reviews. Your app decides what a job is; acppool runs the agents, queues their work, holds their questions
 and permission requests until a person answers, and keeps every turn going when your app restarts.
 
-![A Claude worker asks a question, gets an answer, and finishes its turn while the board is closed](https://raw.githubusercontent.com/lunochkin/acppool/main/docs/demo.gif)
+![A task is given to a worker with one click; the worker reads, writes hello.py, asks permission to run it, is allowed, and the task is done](https://raw.githubusercontent.com/lunochkin/acppool/main/docs/board.gif)
 
 It comes in two halves:
 
@@ -62,8 +62,13 @@ python3 examples/board.py
 > give ada Write hello.py that greets me. Use the ask tool to ask me which language I want.
 ```
 
-Leave the board while ada works, start it again, and ada's turn is still running or done. The demo above is
-[`docs/demo.tape`](docs/demo.tape), recorded with [VHS](https://github.com/charmbracelet/vhs).
+Leave the board while ada works, start it again, and ada's turn is still running or done:
+
+![A Claude worker asks a question, gets an answer, and finishes its turn while the board is closed](https://raw.githubusercontent.com/lunochkin/acppool/main/docs/demo.gif)
+
+The two recordings are made again from [`docs/board.record.js`](docs/board.record.js) (the web board with a scripted
+demo agent, `examples/demo_agent.py`) and [`docs/demo.tape`](docs/demo.tape) (the terminal board, with
+[VHS](https://github.com/charmbracelet/vhs)).
 
 ## Install
 

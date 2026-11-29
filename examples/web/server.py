@@ -11,6 +11,7 @@ The supervisor is examples/agentd.py, started here when none answers; it outlive
 import datetime
 import json
 import mimetypes
+import os
 import subprocess
 import sys
 import threading
@@ -26,7 +27,7 @@ from agentd import DB, STATE, UPLOADS
 
 from acppool import client, control, pool, push, sessions
 
-PORT = 8791
+PORT = int(os.environ.get("ACPPOOL_EXAMPLE_PORT") or 8791)
 DIST = HERE / "dist"
 TASKS = STATE / "tasks.json"
 ACTIVITY = STATE / "activity.jsonl"
@@ -122,7 +123,7 @@ def timeline(name: str) -> list[dict]:
     lead = (datetime.datetime.fromisoformat(s["at"]) - datetime.timedelta(seconds=60)).isoformat(timespec="seconds") if s["at"] else ""
     job = lambda ev: {"kind": ev["kind"], "name": ev["name"]} if ev["action"] == "assign" and ev.get("name") else None
     return sessions.blocks(STATE / "sessions", name, s, activity(name, lead), job_of=job,
-                           during=frozenset({"ask"}), hidden=frozenset({"take", "start"}), keep=80)
+                           during=frozenset({"ask"}), hidden=frozenset({"take", "start", "permit"}), keep=80)  # an answered permission shows on its call
 
 
 def join(kind: str, folder: str) -> dict:
