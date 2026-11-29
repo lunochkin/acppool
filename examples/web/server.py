@@ -22,8 +22,9 @@ from urllib.parse import parse_qs, urlparse
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent.parent)]  # examples/agentd.py, and acppool itself, uninstalled
 
-from acppool import client, control, pool, push, sessions
 from agentd import DB, STATE, UPLOADS
+
+from acppool import client, control, pool, push, sessions
 
 PORT = 8791
 DIST = HERE / "dist"
@@ -89,9 +90,27 @@ STORE, SUP = pool.SqliteStore(DB), Supervisor()
 APP = Board(STORE, SUP)
 
 
+def progress(ts: list[dict], workers: list[dict]) -> list[dict]:
+    """Each task with where it stands: with a worker now (its job, or in its queue), done by the worker it was last given
+    to, taken back, or open."""
+    last: dict[str, dict] = {}
+    for e in activity():
+        if e.get("kind") == "task" and e.get("action") in ("assign", "queue", "drop", "takeback"):
+            last[e["name"]] = e
+    out = []
+    for t in ts:
+        holder = next((w for w in workers if (w["job"] or {}).get("name") == t["id"]), None)
+        queued = next((w for w in workers if any(q["name"] == t["id"] for q in w.get("queue", []))), None)
+        e = last.get(t["id"])
+        state = ("working" if holder else "queued" if queued else "open" if not e
+                 else "back" if e["action"] in ("drop", "takeback") else "done")
+        out.append({**t, "state": state, "by": (holder or queued or {}).get("name") or (e or {}).get("by"), "since": (e or {}).get("at")})
+    return out
+
+
 def state() -> dict:
-    known = SUP.agents()
-    return {"tasks": tasks(), "workers": [{**w, "context": push.context(w["live"] or {})} for w in pool.workers(STORE, known)]}
+    workers = [{**w, "context": push.context(w["live"] or {})} for w in pool.workers(STORE, SUP.agents())]
+    return {"tasks": progress(tasks(), workers), "workers": workers}
 
 
 def timeline(name: str) -> list[dict]:

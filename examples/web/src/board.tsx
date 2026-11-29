@@ -3,7 +3,8 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { setupPool, type Job, type Worker } from "./acppool/index.js";
 
-export interface Task { id: string; title: string; notes: string; at: string }
+// a task, and where it stands: open, queued or worked on by a worker now, done by the one it was last given to, or taken back
+export interface Task { id: string; title: string; notes: string; at: string; state: "open" | "queued" | "working" | "done" | "back"; by?: string; since?: string }
 export interface State { tasks: Task[]; workers: Worker[] }
 
 // the state everything draws from: read every 2 s, and at once after an action

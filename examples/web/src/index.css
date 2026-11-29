@@ -1,21 +1,22 @@
-/* The example board's look: Tailwind v4 with shadcn's tokens, and the colours acppool's components draw states in */
+/* The example board's look: Tailwind v4 with shadcn's tokens on a cool, quiet ground, so the colours acppool's
+   components draw states in (working, asking, queued) are what the eye finds first */
 @import "tailwindcss";
 /* acppool's components, linked in as src/acppool: their classes too */
 @source "./acppool";
 
 :root {
   --radius: 0.5rem;
-  --background: oklch(0.985 0.002 90);
-  --foreground: oklch(0.24 0.02 250);
+  --background: oklch(0.972 0.005 250);
+  --foreground: oklch(0.23 0.03 255);
   --card: oklch(1 0 0);
   --popover: oklch(1 0 0);
   --popover-foreground: oklch(0.24 0.02 250);
-  --muted: oklch(0.955 0.004 90);
+  --muted: oklch(0.948 0.008 250);
   --muted-foreground: oklch(0.5 0.015 250);
-  --accent: oklch(0.955 0.004 90);
-  --border: oklch(0.91 0.005 90);
+  --accent: oklch(0.948 0.008 250);
+  --border: oklch(0.905 0.01 250);
   --ring: oklch(0.55 0.15 255);
-  --primary: oklch(0.5 0.16 255);
+  --primary: oklch(0.47 0.15 262);
   --primary-foreground: oklch(0.98 0 0);
   /* the states: working, it needs you, it waits, a warning, your turn, away */
   --doing: oklch(0.6 0.15 155);
@@ -56,4 +57,6 @@
 @layer base {
   * { border-color: var(--border); }
   body { background: var(--background); color: var(--foreground); font-family: ui-sans-serif, system-ui, sans-serif; }
+  /* where the keyboard is, always visible */
+  :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 }
