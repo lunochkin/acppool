@@ -50,7 +50,7 @@ To use the Python library in your application, install it in your Python environ
 python3 -m pip install acppool
 ```
 
-Use the documentation for your installed release. The **v0.2.0** API takes three arguments for `control.answer(app, worker, text)`. On **main**, pass a fourth argument, the ID of the question the person saw. This lets the board reject a stale answer. The examples below use the checked-out source. [v0.2.0 README](https://github.com/lunochkin/acppool/blob/v0.2.0/README.md)
+When upgrading from **0.2.0 to 0.3.0**, update the board and supervisor together. Pass the displayed question ID as the fourth argument to `control.answer` and `pool.answer` so the board can reject stale answers. [v0.2.0 README](https://github.com/lunochkin/acppool/blob/v0.2.0/README.md)
 
 The Python library has no third-party runtime dependencies. Each real agent needs its own runtime and credentials. The optional React components are TypeScript source that you link into your frontend build. [UI setup](ui/README.md)
 

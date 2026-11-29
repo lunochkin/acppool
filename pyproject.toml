@@ -1,6 +1,6 @@
 [project]
 name = "acppool"
-version = "0.2.0"
+version = "0.3.0"
 description = "A worker pool for coding agents (Claude Code, Codex, any ACP agent), steered by a human."
 readme = "README.md"
 requires-python = ">=3.10"
