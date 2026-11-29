@@ -36,7 +36,8 @@ function Held({ asks, small, title, onClick, children }: { asks: boolean; small?
 }
 
 export interface GiveProps {
-  kind: string; name: string; small?: boolean;
+  kind: string; name: string; small?: boolean;  // kind "": held by whoever holds that name, whatever its kind
+  verb?: string;  // what the button does to whom: "Give to" else; "Review by", say
   candidates?: () => Candidate[];
   onMenu?: (anchor: Element) => void;
   onHolder?: (worker: string) => void;  // a click on who holds it: to its worker's page, say
@@ -45,11 +46,12 @@ export interface GiveProps {
   arrowHint?: string;  // what its menu chooses, for the button's title: "another worker or a note" else
 }
 
-export function GiveButton({ kind, name, small, candidates, onMenu, onHolder, held, holderTitle, arrowHint = "another worker or a note" }: GiveProps) {
+export function GiveButton({ kind, name, small, verb = "Give to", candidates, onMenu, onHolder, held, holderTitle, arrowHint = "another worker or a note" }: GiveProps) {
   const ws = pool().workers() || [];
   const [open, setOpen] = useState(false);
   if (!ws.length) return null;
-  const holder = ws.find((w) => w.job?.kind === kind && w.job?.name === name), queued = ws.find((w) => (w.queue || []).some((x) => x.kind === kind && x.name === name));
+  const is = (x: { kind: string; name: string } | null | undefined) => !!x && x.name === name && (!kind || x.kind === kind);
+  const holder = ws.find((w) => is(w.job)), queued = ws.find((w) => (w.queue || []).some(is));
   const owner = holder || queued, asks = !!holder && ["asking", "approve"].includes(holder.status);
   const o = owner && { w: owner, holds: !!holder, asks };
   if (o) return <Held asks={asks} small={small} onClick={onHolder && (() => onHolder(o.w.name))}
@@ -63,9 +65,9 @@ export function GiveButton({ kind, name, small, candidates, onMenu, onHolder, he
   const main = sure
     ? <Button size="sm" variant="outline" className={cn(h, "rounded-r-none bg-card px-2.5")} onClick={() => void giveIt(sure, kind, name)}
         title={`${isFree(sure) ? `Give it to ${sure.name}; it starts now` : `Queue it for ${sure.name}, ${lands(sure)}`}${r!.near ? `: ${r!.reason || `${sure.name} keeps its context`}` : ""}. The arrow chooses ${arrowHint}`}>
-        <span className={cn("size-1.5 rounded-full", isFree(sure) ? "bg-doing" : "bg-queued")} />{isFree(sure) ? "Give to" : "Queue for"} <b className="font-semibold">{sure.name}</b></Button>
+        <span className={cn("size-1.5 rounded-full", isFree(sure) ? "bg-doing" : "bg-queued")} />{isFree(sure) ? verb : "Queue for"} <b className="font-semibold">{sure.name}</b></Button>
     : <Button size="sm" variant="outline" aria-haspopup="menu" className={cn(h, "rounded-r-none bg-card px-2.5")} onClick={onMenu ? (e) => onMenu(e.currentTarget.parentElement!) : () => setOpen(!open)}>
-        {small ? "Assign…" : "Give to a worker…"}</Button>;
+        {small ? (verb === "Give to" ? "Assign…" : `${verb}…`) : `${verb} a worker…`}</Button>;
   if (onMenu) return <span className="inline-flex">{main}{arrow}</span>;
   return <Drop open={open} close={() => setOpen(false)} anchor={<span className="inline-flex">{main}{arrow}</span>}>
     <GiveMenu kind={kind} name={name} rows={rows} done={() => setOpen(false)} /></Drop>;

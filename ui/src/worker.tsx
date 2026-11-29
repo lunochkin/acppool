@@ -38,7 +38,7 @@ export function CtxBar({ w, withButton, compact }: { w: Worker; withButton?: boo
         disabled={compacting} onClick={() => p.act(w.name, "compact", "", `${w.name}: compaction asked for`)}>{isFree(w) ? "Compact now" : "Compact after this job"}</SmallButton>)
     : w.compactDue ? <span className="text-warn-ink">compacts next</span> : null;
   return (
-    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" title={`Its context: ${c.used.toLocaleString()} of ${c.window.toLocaleString()} tokens${auto ? `; compacted between jobs past ${auto}%` : ""}${w.live?.usage.cost ? `; its session has cost $${w.live.usage.cost.amount.toFixed(2)}` : ""}`}>
+    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" title={`Its context: ${c.used.toLocaleString()} of ${c.window.toLocaleString()} tokens${auto ? `; compacted between jobs past ${auto}%` : ""}${w.live?.usage?.cost ? `; its session has cost $${w.live.usage.cost.amount.toFixed(2)}` : ""}`}>
       {!compact && <span>context</span>}<span className={cn("relative h-1.5 rounded-full bg-muted", compact ? "w-12" : "max-w-40 min-w-16 flex-1")}>
         <i className={cn("absolute inset-y-0 left-0 rounded-full", level === "high" ? "bg-asking" : level === "mid" ? "bg-warn" : "bg-doing")} style={{ width: `${Math.min(100, c.pct)}%` }} />
         {auto > 0 && <b className="absolute -inset-y-1 w-px bg-foreground/50" style={{ left: `${auto}%` }} />}</span>
