@@ -12,3 +12,4 @@ export function ago(at: string) {
   if (s < 86400) return `${Math.floor(s / 3600)} h`;
   return dayMonth(at);
 }
+export const clock = (at: At) => date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });

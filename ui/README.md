@@ -46,3 +46,7 @@ hook that highlights code, shiki say; plain lines without) are optional.
 Then draw them anywhere: `<GiveButton kind="issue" name="#42" />`, `<StateBadge st={w.status} />`,
 `<PermissionAsk w={w} />`, `<Steps steps={turn.steps} />`. A board with its own suggestions or its own give menu
 passes `candidates` and `onMenu` to `GiveButton`.
+
+A worker's page is its `<Timeline>`, over the blocks `acppool.sessions.blocks` makes of its session and the board's
+own events, then `<NeedsYou w={w} />`; the board draws its events (`renderEvent`) and keeps its own composer and
+frame. `<NeedRow>` is one worker in a list of what waits on you.

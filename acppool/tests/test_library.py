@@ -107,6 +107,34 @@ class Library(unittest.TestCase):
                           (sessions.local("2026-11-27T11:00:01+00:00"), sessions.local("2026-11-27T11:00:03+00:00"))])
         self.assertEqual(sessions.job_stretches(logs, "nothing"), [])
 
+    def test_a_session_reads_as_blocks_with_the_boards_events_in_time(self):
+        from acppool import sessions
+        logs = Path(tempfile.mkdtemp(prefix="acppool-"))
+        self.addCleanup(shutil.rmtree, logs, True)
+        at = lambda m, sec: f"2026-11-27T10:{m:02d}:{sec:02d}+00:00"
+        lines = [(at(1, 0), {"kind": "session", "session": "s1", "why": "resume"}),
+                 (at(1, 0), {"kind": "prompt", "text": "fix it", "job": {"name": "j1"}}),
+                 (at(1, 5), {"kind": "message", "text": "on it"}),
+                 (at(1, 30), {"kind": "turn", "stop": "end_turn"}),
+                 (at(2, 0), {"kind": "prompt", "text": "and this"}),
+                 (at(2, 9), {"kind": "turn", "stop": "end_turn"})]
+        (logs / "w.jsonl").write_text("".join(json.dumps({"at": t, **e}) + "\n" for t, e in lines))
+        s = sessions.sessions(logs, "w")[0]
+        local = lambda m, sec: sessions.local(at(m, sec))
+        board = [{"at": local(0, 30), "action": "assign", "kind": "issue", "name": "j1"},  # given just before the session
+                 {"at": local(1, 0), "action": "note", "text": "noted at its first second"},
+                 {"at": local(1, 10), "action": "message", "text": "while it ran"},
+                 {"at": local(1, 40), "action": "take", "text": "hidden"},
+                 {"at": local(2, 0), "action": "message", "text": "and this"}]
+        job = lambda ev: {"kind": ev["kind"], "name": ev["name"]} if ev["action"] == "assign" else None
+        got = sessions.blocks(logs, "w", s, board, job_of=job, during=frozenset({"note"}), hidden=frozenset({"take"}))
+        self.assertEqual([b["type"] for b in got], ["job", "turn", "sys", "event", "turn"])  # at one second: the turn, then what befell it
+        self.assertEqual(got[0]["name"], "j1")
+        self.assertEqual(got[2]["text"], sessions.BEGAN["resume"])
+        self.assertEqual([e["text"] for e in got[1]["after"]], ["noted at its first second", "while it ran"])
+        self.assertEqual(got[3]["ev"]["text"], "and this")  # it started the second turn: before it
+        self.assertEqual([b["type"] for b in sessions.blocks(logs, "w", s, board, keep=1)], ["event", "turn"])  # the latest turn, with what started it
+
     def test_the_push_runs_on_any_store_and_the_simplest_app(self):
         from acppool import pool, push
 

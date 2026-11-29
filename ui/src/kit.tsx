@@ -3,6 +3,7 @@
 import type { ComponentProps, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { clock, stamp } from "./time.js";
 
 // a notice set off from the content around it, in a tone: all is well (ok), it needs you (asking), it waits (queued)
 const CALLOUT = { ok: "border-doing/30 bg-doing/5", asking: "border-asking/30 bg-asking/5", queued: "border-queued/40 bg-queued/5" } as const;
@@ -15,3 +16,6 @@ export const Warn = ({ children, strong, as: Tag = "span", className, title }: {
 
 export const SmallButton = ({ className, variant = "outline", ...p }: ComponentProps<typeof Button>) =>
   <Button size="sm" variant={variant} {...p} className={cn("h-7 px-2.5 text-xs", variant === "outline" && "bg-card", className)} />;
+
+// a time of day, its full date on hover
+export const Clock = ({ at, className }: { at: string; className?: string }) => <span className={cn("cursor-help tabular-nums", className)} title={stamp(at)}>{clock(at)}</span>;

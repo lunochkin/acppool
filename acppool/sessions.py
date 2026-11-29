@@ -207,6 +207,63 @@ def fold(log: list[dict]) -> tuple[list[dict], list[dict]]:
     return turns, loose
 
 
+BEGAN = {"resume": "took up an earlier session again", "lost": "its session could not be resumed, so it began a new one"}
+_folded: dict[tuple, tuple] = {}  # a closed session's turns, by its log and span: it no longer changes
+
+
+def _fold_of(logs: Path, name: str, s: dict) -> tuple[list[dict], list[dict]]:
+    key = (str(logs), name, s["start"], s["end"])
+    got = _folded.get(key) if s["end"] is not None else None
+    if got is None:
+        got = fold(read(logs, name, s))
+        if s["end"] is not None:
+            if len(_folded) > 64:
+                _folded.clear()
+            _folded[key] = got
+    return json.loads(json.dumps(got))  # a copy: the caller's turns get the board's events
+
+
+def blocks(logs: Path, name: str, s: dict, events: list[dict], job_of=lambda ev: None, during: frozenset = frozenset(),
+           hidden: frozenset = frozenset(), keep: int = 0) -> list[dict]:
+    """One session of a worker's as a board draws it, in time: each job given it (`job`), each turn (`fold`'s), what
+    befell it (`sys`), and the board's own events by the worker (`event`, the event as `ev`). An event while a turn
+    ran goes into the turn's `after`, so it reads among the turn's steps; what you sent at a turn's first second
+    started it, and stands before it, unless its action is in `during` (a note, a question: the turn's own).
+
+    `events` are the board's, oldest first, each with `at` (local time, as the turns have it) and `action`; from a
+    minute before the session began, so the job it began with is among them. `job_of(ev)` says which give a job (its
+    `kind`, `name` and whatever else the divider shows), else None; actions in `hidden` are not shown. With keep, only
+    the latest turns."""
+    turns, loose = _fold_of(logs, name, s)
+    if keep:
+        turns = turns[-keep:]
+    since = max(turns[0]["at"] if keep and len(turns) == keep else "", s.get("at") or "")
+    if s.get("why") in BEGAN and s.get("at"):
+        loose.insert(0, {"type": "sys", "at": s["at"], "text": BEGAN[s["why"]]})
+    lead = (datetime.datetime.fromisoformat(s["at"]) - datetime.timedelta(seconds=60)).strftime(ISO) if s.get("at") else ""
+    sent = [j.get("name") for j in s.get("jobs") or []]
+    out: list[dict] = []
+    for ev in events:
+        if ev.get("action") in hidden:
+            continue
+        job = job_of(ev)
+        if job:
+            begun = sent and job.get("name") == sent[0] and lead <= ev["at"] < since  # the job the session began for
+            if (ev["at"] >= since or begun) and (not sent or job.get("name") in sent):
+                out.append({"type": "job", "at": ev["at"], **job})
+            continue
+        if ev["at"] < since:
+            continue
+        within = next((t for t in reversed(turns) if (t["at"] <= ev["at"] if ev.get("action") in during else t["at"] < ev["at"])
+                       and ev["at"] <= (t["end"] or "9")), None)
+        if within:
+            within["after"].append(ev)
+        else:
+            out.append({"type": "event", "at": ev["at"], "ev": ev})
+    rank = {"job": 0, "event": 1, "turn": 2, "sys": 3}  # at the same second: the job, what you sent, the turn it started
+    return sorted(out + turns + [x for x in loose if x["at"] >= since], key=lambda b: (b["at"], rank[b["type"]]))
+
+
 def tokens(e: dict) -> dict[str, list[int]]:
     """A turn's tokens by model, each [input, cache writes, cache reads, output]. Any ACP agent reports the turn's
     `usage`; Claude's and Codex's adapters also split it by model, Claude's the models it runs in the background included."""
