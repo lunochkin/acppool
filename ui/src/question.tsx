@@ -2,7 +2,6 @@
 // while it waits; several asked together, an option or your own answer for each, sent as one. `onChoose` and
 // `onAnswers` send the answer (the board words it); `extra` is an optional checkbox whose value goes with it.
 import { useState } from "react";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { pool } from "./setup.js";
@@ -24,7 +23,7 @@ export function QuestionCard({ q, chosen, ...a }: { q: Q; chosen?: string | null
 
 function Extra({ extra, on, set, className }: { extra?: Answering["extra"]; on: boolean; set: (v: boolean) => void; className?: string }) {
   return extra ? <label className={cn("flex items-center gap-1.5 text-xs text-muted-foreground", className)} title={extra.title}>
-    <Checkbox checked={on} onCheckedChange={(v) => set(v === true)} /> {extra.label}</label> : null;
+    <input type="checkbox" checked={on} onChange={(e) => set(e.target.checked)} className="size-3.5 accent-primary" /> {extra.label}</label> : null;
 }
 
 function SingleQuestion({ q, chosen, onChoose, extra }: { q: Q; chosen?: string | null } & Answering) {

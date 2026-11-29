@@ -10,9 +10,9 @@ own source and builds it with the rest.
 
 ## What a board needs
 
-- **React, Vite and Tailwind v4, with shadcn/ui** under `@/components/ui`: `button`, `checkbox`, `input`,
-  `popover`, `trace` and `code-block`, plus `cn` in `@/lib/utils` and a `useHighlightedCode(code, lang)` hook in
-  `@/hooks/use-highlighted-code`; and `lucide-react`.
+- **React, Vite and Tailwind v4, with shadcn/ui** of either flavour (Radix or Base UI): `button` and `input`
+  under `@/components/ui`, `cn` in `@/lib/utils`, `class-variance-authority` and `lucide-react`. The trace and the
+  code block a turn's steps are drawn on come with these components (`src/prims`), and so do their menu and folds.
 - **Its colours** as Tailwind colours: `doing` (working, all is well), `asking` (it needs you), `queued` (it waits),
   `warn` and `warn-ink`, `ready` (your turn) and `blocked` (away).
 - **The link**, kept as a link so the files resolve `react` and `@/` from the board:
@@ -40,7 +40,8 @@ setupPool({
 ```
 
 `give` (how a piece of work goes to a worker, `act(worker, "give", item)` by default), `inline`, `rich`,
-`jobTitle`, `hue`, `autoCompact` and `states` (your own states, or the pool's in your words) are optional.
+`jobTitle`, `hue`, `autoCompact`, `states` (your own states, or the pool's in your words) and `useHighlight` (a
+hook that highlights code, shiki say; plain lines without) are optional.
 
 Then draw them anywhere: `<GiveButton kind="issue" name="#42" />`, `<StateBadge st={w.status} />`,
 `<PermissionAsk w={w} />`, `<Steps steps={turn.steps} />`. A board with its own suggestions or its own give menu

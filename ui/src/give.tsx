@@ -2,11 +2,10 @@
 // asks you). Else its main part gives the work to the board's suggested worker in one click, and its arrow opens a
 // menu to choose another, with a note. The board says who can take it and why (candidates), and may open a menu of
 // its own (onMenu); without one the menu here lists every worker that is not gone, the free ones first.
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import { pool } from "./setup.js";
 import { isFree, says } from "./states.js";
@@ -68,8 +67,24 @@ export function GiveButton({ kind, name, small, candidates, onMenu, onHolder, he
     : <Button size="sm" variant="outline" aria-haspopup="menu" className={cn(h, "rounded-r-none bg-card px-2.5")} onClick={onMenu ? (e) => onMenu(e.currentTarget.parentElement!) : () => setOpen(!open)}>
         {small ? "Assign…" : "Give to a worker…"}</Button>;
   if (onMenu) return <span className="inline-flex">{main}{arrow}</span>;
-  return <Popover open={open} onOpenChange={setOpen}><PopoverAnchor asChild><span className="inline-flex">{main}{arrow}</span></PopoverAnchor>
-    <PopoverContent align="start" className="w-80 p-3"><GiveMenu kind={kind} name={name} rows={rows} done={() => setOpen(false)} /></PopoverContent></Popover>;
+  return <Drop open={open} close={() => setOpen(false)} anchor={<span className="inline-flex">{main}{arrow}</span>}>
+    <GiveMenu kind={kind} name={name} rows={rows} done={() => setOpen(false)} /></Drop>;
+}
+
+// a panel under its anchor, shut by a click elsewhere or Escape: markup of its own, so the button needs no shadcn
+// flavour (Radix or Base UI)
+function Drop({ open, close, anchor, children }: { open: boolean; close: () => void; anchor: ReactNode; children: ReactNode }) {
+  const box = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => { if (box.current && !box.current.contains(e.target as Node)) close(); };
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => { document.removeEventListener("mousedown", away); document.removeEventListener("keydown", esc); };
+  }, [open, close]);
+  return <span ref={box} className="relative inline-flex">{anchor}
+    {open && <div role="dialog" className="absolute top-full left-0 z-50 mt-1 w-80 rounded-lg border bg-popover p-3 text-popover-foreground shadow-md">{children}</div>}</span>;
 }
 
 // who, then a note, then one button that says what happens

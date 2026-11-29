@@ -23,11 +23,19 @@ export interface PoolSetup {
   hue?: (name: string) => number;  // a worker's own colour, 0-360
   autoCompact?: () => number;  // percent of its context past which a worker is compacted between jobs; 0 never
   states?: Record<string, State>;  // the board's states beside the pool's, or the pool's worded its way
+  // code highlighted, a node per line (a hook: shiki, say); plain lines when not given
+  useHighlight?: (code: string, lang: string) => ReactNode[];
 }
 
 let current: PoolSetup | null = null;
 
 export function setupPool(s: PoolSetup) { current = s; }
+
+// code as highlighted lines: the board's hook, or the plain lines
+export function useHighlight(code: string, lang: string): ReactNode[] {
+  if (!current) throw new Error("acppool/ui: call setupPool first");
+  return current.useHighlight ? current.useHighlight(code, lang) : code.replace(/\n$/, "").split("\n");
+}
 
 // whether an action on a worker is under way: the board's hook, called the same way on every draw
 export function usePending(worker: string, action: string): boolean {

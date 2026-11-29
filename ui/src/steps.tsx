@@ -1,11 +1,10 @@
-// A turn of a worker's session, on shadcn's Trace and Code Block (and the board's useHighlightedCode hook): what it says and thinks, its plan, and each
+// A turn of a worker's session, on shadcn's Trace and Code Block (in prims/; highlighted by the board's hook, if any): what it says and thinks, its plan, and each
 // tool call as one collapsible step with its input, output and diffs.
 import { ClipboardList, FilePen, FileText, Globe, ListTodo, Search, Sparkles, Terminal, Wrench, type LucideIcon } from "lucide-react";
-import { Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle } from "@/components/ui/trace";
-import { CodeBlock, CodeBlockActions, CodeBlockContent, CodeBlockCopyButton, CodeBlockHeader, CodeBlockLine, CodeBlockTitle } from "@/components/ui/code-block";
-import { useHighlightedCode } from "@/hooks/use-highlighted-code";
+import { Trace, TraceCollapsible, TraceCollapsibleContent, TraceCollapsibleTrigger, TraceDescription, TraceIcon, TraceLine, TraceTitle } from "./prims/trace.js";
+import { CodeBlock, CodeBlockActions, CodeBlockContent, CodeBlockCopyButton, CodeBlockHeader, CodeBlockLine, CodeBlockTitle } from "./prims/code-block.js";
 import { cn } from "@/lib/utils";
-import { pool } from "./setup.js";
+import { pool, useHighlight } from "./setup.js";
 import type { Step } from "./types.js";
 
 const ICON: Record<string, LucideIcon> = { Bash: Terminal, execute: Terminal, Read: FileText, read: FileText, Edit: FilePen, Write: FilePen, MultiEdit: FilePen, edit: FilePen,
@@ -17,7 +16,7 @@ const short = (path: string | null | undefined, cwd?: string) => path && cwd && 
 const langOf = (path?: string | null) => LANG[(path || "").split(".").pop() || ""] || "text";
 
 function Code({ value, lang = "text", title }: { value: string; lang?: string; title?: string }) {
-  const lines = useHighlightedCode(value, lang);
+  const lines = useHighlight(value, lang);
   return <CodeBlock size="sm" className="bg-card">
     <CodeBlockHeader><CodeBlockTitle>{title}</CodeBlockTitle><CodeBlockActions><CodeBlockCopyButton value={value} /></CodeBlockActions></CodeBlockHeader>
     <CodeBlockContent className="max-h-80">{lines.map((l, i) => <CodeBlockLine key={i}>{l}</CodeBlockLine>)}</CodeBlockContent></CodeBlock>;
