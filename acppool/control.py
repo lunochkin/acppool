@@ -85,8 +85,12 @@ def unqueue_one(app: App, name: str, item: str) -> None:
     app.record("unqueue", name, item)
 
 
-def reorder(app: App, name: str, item: str, before: str | None) -> None:
+def reorder(app: App, name: str, item: str, before: str | None) -> int:
+    """A queued item moved before another, or to the end (before None). Returns its new place, from 1."""
     pool.reorder(app.store, name, item, before)
+    place = 1 + [x["name"] for x in _member(app, name).get("queue", [])].index(item)
+    app.record("requeue", name, f"{item}, now {place}")
+    return place
 
 
 def unqueue(app: App, name: str, item: str) -> None:
