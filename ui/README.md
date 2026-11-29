@@ -41,7 +41,8 @@ setupPool({
 });
 ```
 
-`give` (how a piece of work goes to a worker, `act(worker, "give", item)` by default), `inline`, `rich`,
+`give` (how a piece of work goes to a worker, `act(worker, "give", item)` by default), `upload` and `accept` (a
+file attached to a message, and the line the message carries for it), `inline`, `rich`,
 `jobTitle`, `hue`, `autoCompact`, `states` (your own states, or the pool's in your words) and `useHighlight` (a
 hook that highlights code, shiki say; plain lines without) are optional.
 
@@ -51,5 +52,7 @@ passes `candidates` and `onMenu` to `GiveButton`.
 
 A worker's page is its `<WorkerThread>`, over the blocks `acppool.sessions.blocks` makes of its session and the
 board's own events: each turn's steps as assistant-ui's message parts, each tool call a row of its own, the board's
-events drawn by the board (`renderEvent`), `<NeedsYou w={w} />` at its end (`footer`). The board may keep its own
-composer (`composer`). `<NeedRow>` is one worker in a list of what waits on you.
+events drawn by the board (`renderEvent`), `<NeedsYou w={w} />` at its end (`footer`). Its composer is assistant-ui's:
+a draft per worker, files that go up through the setup's `upload` as they are attached, an answer or a message,
+Stop and Release; the board adds its own buttons (`tools`) and its own ways to send (`sends`). `takeDraft(worker)`
+takes what is typed, for a note that goes with a chosen option. `<NeedRow>` is one worker in a list of what waits on you.

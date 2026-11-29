@@ -23,6 +23,10 @@ export interface PoolSetup {
   hue?: (name: string) => number;  // a worker's own colour, 0-360
   autoCompact?: () => number;  // percent of its context past which a worker is compacted between jobs; 0 never
   states?: Record<string, State>;  // the board's states beside the pool's, or the pool's worded its way
+  // a file attached to a message, uploaded to the board: the line the message carries for it (a link the supervisor
+  // sends as an image, say); no attaching when not given. accept: the files it takes, "*" when not given
+  upload?: (file: File) => Promise<string>;
+  accept?: string;
   // code highlighted, a node per line (a hook: shiki, say); plain lines when not given
   useHighlight?: (code: string, lang: string) => ReactNode[];
 }

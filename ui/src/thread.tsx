@@ -2,13 +2,16 @@
 // makes of its session, as assistant-ui's messages over its external-store runtime. Each turn's steps are its parts,
 // each tool call a row of its own (opened, the step as Steps draws it); what you sent is yours; the board's events,
 // the jobs given and what befell the agent are data parts the board draws (renderEvent, renderJob). assistant-ui keeps
-// the scrolling, the running state and, unless the board brings its own (composer), the composer.
-import { createContext, useContext, type ReactNode } from "react";
+// the scrolling, the running state and the composer: its files go up through the board's upload, its sends through act.
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import {
-  AssistantRuntimeProvider, ComposerPrimitive, MessagePrimitive, ThreadPrimitive, useExternalStoreRuntime,
-  type AppendMessage, type ThreadMessageLike, type ToolCallMessagePartProps,
+  AssistantRuntimeProvider, AttachmentPrimitive, ComposerPrimitive, MessagePrimitive, ThreadPrimitive, useExternalStoreRuntime,
+  type AppendMessage, type AttachmentAdapter, type ThreadMessageLike, type ToolCallMessagePartProps,
 } from "@assistant-ui/react";
-import { pool } from "./setup.js";
+import { Paperclip, Square } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { pool, type PoolSetup } from "./setup.js";
+import { questionParts } from "./text.js";
 import { OneStep } from "./steps.js";
 import { Clock } from "./kit.js";
 import type { Step, Worker } from "./types.js";
@@ -101,6 +104,9 @@ const PARTS = { Text, Reasoning: Thought, tools: { Fallback: ToolCall },
 const UserMessage = () => <MessagePrimitive.Root className="my-2 flex justify-end"><div className="max-w-[80%] rounded-2xl rounded-tr-sm bg-primary/10 px-3 py-2 text-sm"><MessagePrimitive.Parts components={PARTS} /></div></MessagePrimitive.Root>;
 const AssistantMessage = () => <MessagePrimitive.Root className="my-1 min-w-0"><MessagePrimitive.Parts components={PARTS} /></MessagePrimitive.Root>;
 
+// a send of the composer's text another way than as a message: "Send and reopen", say. False keeps the text
+export interface SendAs { label: ReactNode; title?: string; send: (text: string) => Promise<boolean> }
+
 export interface WorkerThreadProps {
   name: string; w?: Worker; blocks?: Block[]; cwd?: string;
   renderEvent: (ev: BoardEvent) => ReactNode;  // the board's card for one of its events
@@ -108,36 +114,131 @@ export interface WorkerThreadProps {
   mine?: (ev: BoardEvent) => string | null;  // the text you sent, for an event that is yours: drawn as your message
   keyOf?: (ev: BoardEvent) => string;
   footer?: ReactNode;  // at the thread's end, in its scroll: NeedsYou, say
-  composer?: ReactNode | false;  // the board's own, below the thread; false none; else assistant-ui's, sending through act
+  composer?: false;  // no composer: a thread to read
+  tools?: ReactNode;  // the board's own buttons in the composer's bar
+  sends?: SendAs[];  // the board's own ways to send what is typed
   className?: string;
 }
 
 const MINE = new Set(["message", "answer", "typed"]);
 const yours = (ev: BoardEvent) => { const x = ev as BoardEvent & { text?: string }; return MINE.has(ev.action) && x.text ? x.text : null; };
 
-export function WorkerThread({ name, w, blocks, cwd, renderEvent, renderJob, mine = yours, keyOf = eventKey, footer, composer, className }: WorkerThreadProps) {
-  const running = !!w && ["working", "reading", "approve"].includes(w.status);
+// what you typed for each worker and did not send: kept when you leave its page; and each open composer, by worker
+const drafts: Record<string, string> = {};
+const boxes = new Map<string, { getState(): { text: string }; reset(): Promise<void> }>();
+const keep = (name: string, text: string) => { if (text) drafts[name] = text; else delete drafts[name]; };
+
+// what is typed to a worker, taken out of its box: the note that goes with an option you choose, say
+export function takeDraft(name: string): string {
+  const box = boxes.get(name), text = (box ? box.getState().text : drafts[name] || "").trim();
+  keep(name, "");
+  void box?.reset();
+  return text;
+}
+// each file's upload, begun when it is attached: the line the message carries for it
+const uploads = new Map<string, Promise<string>>();
+
+function attachments(): AttachmentAdapter | undefined {
+  const { upload, accept } = pool() as PoolSetup;
+  if (!upload) return undefined;
+  return {
+    accept: accept || "*",
+    async *add({ file }) {
+      const name = file.name || `pasted.${file.type.split("/")[1] || "bin"}`;
+      const base = { id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, type: file.type.startsWith("image/") ? "image" : "file", name, contentType: file.type, file };
+      const line = upload(new File([file], name, { type: file.type }));
+      uploads.set(base.id, line);
+      yield { ...base, status: { type: "running", reason: "uploading", progress: 0 } };
+      try {
+        await line;
+        yield { ...base, status: { type: "requires-action", reason: "composer-send" } };
+      } catch (e) {
+        yield { ...base, status: { type: "incomplete", reason: "error", message: String((e as Error).message || e) } };
+      }
+    },
+    async remove(a) { uploads.delete(a.id); },
+    async send(a) {
+      const line = await uploads.get(a.id)!;
+      uploads.delete(a.id);
+      return { ...a, status: { type: "complete" }, content: [{ type: "text", text: line }] };
+    },
+  };
+}
+
+// a file attached, while it goes up: its name, and a way to take it off
+const Attached = () => <AttachmentPrimitive.Root className="inline-flex max-w-56 items-center gap-1 rounded-md border bg-card px-2 py-0.5 text-xs">
+  <span className="truncate"><AttachmentPrimitive.Name /></span><AttachmentPrimitive.Remove className="text-muted-foreground hover:text-foreground" aria-label="Remove">×</AttachmentPrimitive.Remove></AttachmentPrimitive.Root>;
+
+export function WorkerThread(props: WorkerThreadProps) {
+  return <Thread key={props.name} {...props} />;  // one runtime per worker: its own composer and draft
+}
+
+function Thread({ name, w, blocks, cwd, renderEvent, renderJob, mine = yours, keyOf = eventKey, footer, composer, tools, sends, className }: WorkerThreadProps) {
+  const p = pool(), running = !!w && ["working", "reading", "approve"].includes(w.status), asking = w?.status === "asking" && !!w.question;
+  const [plain, setPlain] = useState(false), [sending, setSending] = useState<string | null>(null);
+  const deliver = async (text: string, how?: (t: string) => Promise<boolean>) => {
+    setSending(text);
+    try { return await (how ? how(text) : p.act(name, asking && !plain ? "answer" : "message", text, asking && !plain ? `Answered ${name}` : `Sent to ${name}`)); }
+    finally { setSending(null); }
+  };
   const runtime = useExternalStoreRuntime<ThreadMessageLike>({
     messages: messagesOf(blocks || [], running, mine, keyOf), isRunning: running, convertMessage: (m) => m,
+    adapters: { attachments: attachments() },
     onNew: async (m: AppendMessage) => {
-      const text = m.content.map((c) => c.type === "text" ? c.text : "").join("\n").trim();
-      if (text) await pool().act(name, w?.status === "asking" ? "answer" : "message", text, `Sent to ${name}`);
+      const lines = (m.attachments || []).flatMap((a) => a.content.map((c) => c.type === "text" ? c.text : ""));
+      const text = [m.content.map((c) => c.type === "text" ? c.text : "").join("\n").trim(), ...lines].filter(Boolean).join("\n\n");
+      keep(name, "");
+      if (text && !(await deliver(text))) runtime.thread.composer.setText(text);  // not sent: back in the box
     },
-    onCancel: async () => { await pool().act(name, "interrupt", "", `${name} stopped`); },
+    onCancel: async () => { await p.act(name, "interrupt", "", `${name} stopped and held`); },
   });
+  useEffect(() => {
+    const c = runtime.thread.composer;
+    if (drafts[name]) c.setText(drafts[name]);
+    boxes.set(name, c);
+    const off = c.subscribe(() => keep(name, c.getState().text));
+    return () => { off(); if (boxes.get(name) === c) boxes.delete(name); };
+  }, [runtime, name]);
+  // another way to send what is typed: its text and its files' lines, the box emptied if it went
+  const sendAs = async (s: SendAs) => {
+    const c = runtime.thread.composer, st = c.getState();
+    const lines = await Promise.all(st.attachments.map((a) => uploads.get(a.id)).filter(Boolean) as Promise<string>[]);
+    const text = [st.text.trim(), ...lines].filter(Boolean).join("\n\n");
+    if (!text) return;
+    await c.reset();
+    keep(name, "");
+    if (!(await deliver(text, s.send))) c.setText(st.text);
+  };
+  const placeholder = asking ? (questionParts(w!.question!).options.length ? "Choose above, or write your own answer; with a choice, this is added as a note" : `Answer ${name}`)
+    : running ? `Message ${name}: it reads it inside its running turn` : `Message ${name}`;
+  const button = "inline-flex h-8 items-center gap-1 rounded-md px-3 text-sm";
   return <Board.Provider value={{ renderEvent, renderJob, cwd }}><AssistantRuntimeProvider runtime={runtime}>
     <ThreadPrimitive.Root className={className ?? "grid h-full min-h-0 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)_auto] bg-muted/30"}>
       <ThreadPrimitive.Viewport className="relative min-h-0 overflow-y-auto p-4">
         {!blocks ? <p className="text-sm text-muted-foreground">Reading its session…</p> : !blocks.length && <p className="text-sm text-muted-foreground">Nothing between you yet.</p>}
         <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+        {sending && <div className="my-2 flex justify-end opacity-60"><div className="max-w-[80%] rounded-2xl rounded-tr-sm bg-primary/10 px-3 py-2 text-sm">
+          <div className="text-xs">You <span className="text-muted-foreground">sending…</span></div><div className="mt-0.5">{p.md(sending)}</div></div></div>}
         {footer}
         <ThreadPrimitive.ScrollToBottom className="sticky bottom-2 ml-auto grid size-7 place-items-center rounded-full border bg-card text-xs shadow-sm disabled:invisible">↓</ThreadPrimitive.ScrollToBottom>
       </ThreadPrimitive.Viewport>
-      {composer === undefined ? <ComposerPrimitive.Root className="flex items-end gap-2 border-t bg-card p-2">
-        <ComposerPrimitive.Input placeholder={w?.status === "asking" ? `Answer ${name}` : `Message ${name}`} className="max-h-40 min-h-9 flex-1 resize-none rounded-md border bg-background px-2 py-1.5 text-sm" />
-        <ThreadPrimitive.If running={false}><ComposerPrimitive.Send className="h-9 rounded-md bg-primary px-3 text-sm text-primary-foreground">Send</ComposerPrimitive.Send></ThreadPrimitive.If>
-        <ThreadPrimitive.If running><ComposerPrimitive.Cancel className="h-9 rounded-md border px-3 text-sm">Stop</ComposerPrimitive.Cancel></ThreadPrimitive.If>
-      </ComposerPrimitive.Root> : composer || null}
+      {composer !== false && w && <ComposerPrimitive.Root className="grid gap-2 border-t bg-card px-4 pt-3 pb-4">
+        <ComposerPrimitive.AttachmentDropzone className={cn("grid gap-1.5 rounded-lg border bg-background px-2.5 py-2 focus-within:ring-3 focus-within:ring-ring/30 data-[dragging=true]:border-primary", asking && "border-asking")}>
+          <div className="flex flex-wrap gap-1 empty:hidden"><ComposerPrimitive.Attachments components={{ Attachment: Attached }} /></div>
+          <ComposerPrimitive.Input placeholder={placeholder} rows={3} className="max-h-[40vh] min-h-16 w-full resize-none bg-transparent text-sm outline-none" />
+          <div className="flex items-center gap-1.5">
+            {(pool() as PoolSetup).upload && <ComposerPrimitive.AddAttachment className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground" title="Attach files: images reach it as images; you may also paste or drop them here"><Paperclip className="size-4" /></ComposerPrimitive.AddAttachment>}
+            {tools}
+            <ComposerPrimitive.Send className={cn(button, "ml-auto bg-primary text-primary-foreground disabled:opacity-50")}>{asking && !plain ? "Answer" : "Send"}</ComposerPrimitive.Send></div>
+        </ComposerPrimitive.AttachmentDropzone>
+        {(w.held || asking || running || sends?.length) && <div className="flex flex-wrap items-center justify-end gap-3.5 text-xs text-muted-foreground">
+          {w.held && <span className="mr-auto flex items-center gap-2">Held: the board gives it no new job.
+            <button type="button" className={cn(button, "h-7 border bg-card px-2.5 text-xs")} onClick={() => void p.act(name, "release", "", `${name} released`)}>Release</button></span>}
+          {asking && <label className="flex items-center gap-1.5"><input type="checkbox" checked={plain} onChange={(e) => setPlain(e.target.checked)} className="size-3.5 accent-primary" /> Send as a message, not the answer</label>}
+          {running && <ComposerPrimitive.Cancel className={cn(button, "h-7 border bg-card px-2.5 text-xs")} title="End its turn now, mid-step, and hold it: the board gives it nothing until you release it">
+            <Square className="size-3 fill-current" />Stop</ComposerPrimitive.Cancel>}
+          {sends?.map((s, i) => <button key={i} type="button" title={s.title} className={cn(button, "h-7 border bg-card px-2.5 text-xs")} onClick={() => void sendAs(s)}>{s.label}</button>)}</div>}
+      </ComposerPrimitive.Root>}
     </ThreadPrimitive.Root>
   </AssistantRuntimeProvider></Board.Provider>;
 }
