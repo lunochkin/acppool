@@ -94,5 +94,56 @@ class Limits(unittest.TestCase):
         self.assertEqual(limits.current(agents, line, now=500), got)
 
 
+class Forecast(unittest.TestCase):
+    R = 1_000_000  # a five-hour window's reset; it started at R - 5 h
+
+    def test_the_windows_pace_projects_from_zero_at_its_start(self):
+        now = self.R - 2.5 * 3600  # halfway, at 50%: 20 %/h reaches 100% right at the reset
+        f = limits.forecast("five_hour", 50, self.R, [], now)
+        self.assertEqual(f["window"], {"rate": 20.0, "atReset": 100.0, "full": self.R})
+        self.assertEqual((f["start"], f["resets"], f["now"], f["points"]), (self.R - 5 * 3600, self.R, int(now), []))
+        self.assertNotIn("day", f)
+        self.assertEqual(limits.forecast("five_hour", 20, self.R, [], now)["window"],
+                         {"rate": 8.0, "atReset": 40.0, "full": None})
+
+    def test_the_last_hours_pace_needs_three_hours_of_samples(self):
+        now, start = self.R - 3600, self.R - 5 * 3600
+        hist = [{"t": start + 100, "five_hour": [10, self.R]}, {"t": int(now) - 600, "five_hour": [30, self.R]}]
+        f = limits.forecast("five_hour", 40, self.R, hist, now)
+        self.assertEqual(f["day"]["rate"], round(30 / ((now - start - 100) / 3600), 2))
+        self.assertEqual(f["points"], [[start + 100, 10], [int(now) - 600, 30]])
+        self.assertNotIn("day", limits.forecast("five_hour", 40, self.R, hist[1:], now))
+
+    def test_a_reset_that_drifts_keeps_its_samples_and_a_past_window_is_left_out(self):
+        now = self.R - 3600
+        hist = [{"t": self.R - 7 * 3600, "five_hour": [80, self.R - 5 * 3600]},  # the window before
+                {"t": self.R - 4 * 3600, "five_hour": [5, self.R - 600]},  # Codex: the same window, its reset drifting
+                {"t": self.R - 2 * 3600, "five_hour": [9, self.R - 300]},
+                {"t": self.R - 2 * 3600, "seven_day": [1, 5]}]
+        f = limits.forecast("five_hour", 12, self.R, hist, now)
+        self.assertEqual(f["points"], [[self.R - 4 * 3600, 5], [self.R - 2 * 3600, 9]])
+        self.assertEqual(f["day"]["rate"], round(7 / 3, 2))
+
+    def test_no_forecast_without_a_known_window_or_reset(self):
+        self.assertEqual(limits.forecast("spend_limit", 5, self.R, [], 0), {})
+        self.assertEqual(limits.forecast("five_hour", 5, 0, [], 0), {})
+        self.assertEqual(limits.forecast("five_hour", None, self.R, [], 0), {})
+        self.assertEqual(limits.hours("90m"), 1.5)
+        self.assertEqual(limits.forecast("five_hour", 100, self.R, [], self.R - 3600)["window"]["full"], self.R - 3600)
+
+    def test_a_row_is_kept_when_a_share_or_a_window_moves_or_an_hour_passed(self):
+        a = limits.row({"five_hour": Limit("five_hour", 5, 10_000, 1000.5, "codex")})
+        self.assertEqual(a, {"t": 1000, "five_hour": [5, 10_000]})
+        self.assertTrue(limits.keep(a, None))
+        self.assertFalse(limits.keep({}, a))
+        self.assertFalse(limits.keep({**a, "five_hour": [5, 10_300]}, a))  # the same at a later time: no row
+        self.assertFalse(limits.keep({**a, "t": 1300, "five_hour": [5, 10_300]}, a))  # its reset drifted
+        self.assertTrue(limits.keep({**a, "t": 1300, "five_hour": [6, 10_300]}, a))
+        self.assertTrue(limits.keep({**a, "t": 1300, "five_hour": [5, 30_000]}, a))  # a new window
+        self.assertTrue(limits.keep({**a, "t": 1300, "seven_day": [1, 5]}, a))
+        self.assertTrue(limits.keep({**a, "t": 1000 + 3600}, a))
+        self.assertEqual(limits.row({}), {})
+
+
 if __name__ == "__main__":
     unittest.main()

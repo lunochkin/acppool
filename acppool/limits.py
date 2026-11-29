@@ -8,6 +8,7 @@ resets and when that was seen. Sources:
 - `codex()`: the ChatGPT plan's Codex limits, asked of `codex app-server` (codex-acp does not pass them on).
 
 `current(...)` merges readings of one plan: per window, the latest, and none for a window that has reset since.
+`row` and `keep` build a history of readings, and `forecast` projects a window to its reset from it.
 A source that is missing, unreadable or in an unknown shape gives no reading rather than an error.
 """
 
@@ -183,4 +184,70 @@ def current(*readings: dict[str, Limit], now: float | None = None) -> dict[str, 
         for limit in reading.values():
             if not limit.expired(now):
                 _add(out, limit)
+    return out
+
+
+# The history a forecast reads: rows of {"t": epoch seconds, <window>: [pct, resets], ...}, oldest first, kept by the
+# app wherever it likes. `row` makes one from a reading and `keep` says whether it is worth adding.
+
+WINDOW_HOURS = {"five_hour": 5, "seven_day": 7 * 24, "seven_day_opus": 7 * 24, "seven_day_sonnet": 7 * 24}
+DRIFT = 15 * 60  # seconds a reported reset may move and still be the same window: Codex's moves with every reading
+
+
+def hours(window: str) -> float | None:
+    """How long a window runs, by its name (Codex's other windows are named by their minutes, `90m`)."""
+    if window in WINDOW_HOURS:
+        return WINDOW_HOURS[window]
+    if window.endswith("m") and window[:-1].isdigit():
+        return int(window[:-1]) / 60
+    return None
+
+
+def row(limits: dict[str, Limit]) -> dict:
+    """A history row of one plan's limits, stamped with when the newest was seen; empty with no limits."""
+    if not limits:
+        return {}
+    return {"t": int(max(v.seen for v in limits.values())), **{k: [v.pct, v.resets] for k, v in limits.items()}}
+
+
+def keep(new: dict, last: dict | None, every: float = 3600) -> bool:
+    """Whether a row adds to the history: it is later than the last, and a share moved, a window came or went,
+    a reset moved more than `DRIFT`, or `every` seconds have passed."""
+    if not new:
+        return False
+    if not last:
+        return True
+    if new["t"] <= last.get("t", 0):
+        return False
+    if new["t"] - last["t"] >= every:
+        return True
+    a, b = ({k: v for k, v in r.items() if k != "t" and isinstance(v, list)} for r in (new, last))
+    return a.keys() != b.keys() or any(a[k][0] != b[k][0] or abs((a[k][1] or 0) - (b[k][1] or 0)) > DRIFT for k in a)
+
+
+def forecast(window: str, pct: float | None, resets: int, history: list[dict], now: float | None = None) -> dict:
+    """Where a window's share lands at its reset: at the window's average pace (from 0 at its start) and, with 3 hours
+    or more of samples in the last 24, at their pace. Each pace: `rate` (%/h), `atReset` (%, capped at 999) and `full`
+    (epoch seconds when 100% is reached, else None). `points` are the window's samples, [t, pct]; a sample belongs to
+    the window by its time, so a reset that drifts between readings keeps them together."""
+    now = time.time() if now is None else now
+    span = hours(window)
+    if not span or not resets or pct is None:
+        return {}
+    start = resets - span * 3600
+    points = [[h["t"], h[window][0]] for h in history
+              if isinstance(h.get(window), list) and h[window][0] is not None and start <= h["t"] <= now
+              and abs((h[window][1] or resets) - resets) < span * 1800]
+    left = max(0.0, (resets - now) / 3600)
+
+    def pace(rate: float) -> dict:
+        end = pct + rate * left
+        full = now if pct >= 100 else now + (100 - pct) / rate * 3600 if rate > 0 and end >= 100 else None
+        return {"rate": round(rate, 2), "atReset": round(min(end, 999), 1), "full": int(full) if full else None}
+
+    out = {"start": int(start), "resets": resets, "now": int(now), "points": points,
+           "window": pace(pct / max((now - start) / 3600, 1))}
+    recent = [p for p in points if p[0] >= now - 24 * 3600]
+    if recent and now - recent[0][0] >= 3 * 3600:
+        out["day"] = pace(max(0.0, (pct - recent[0][1]) / ((now - recent[0][0]) / 3600)))
     return out
