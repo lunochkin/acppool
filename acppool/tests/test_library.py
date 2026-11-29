@@ -75,6 +75,38 @@ class Library(unittest.TestCase):
         f.write_text(json.dumps({"at": "2026-11-27T11:00:00+00:00", "kind": "session", "session": "s9", "why": "start"}) + "\n")
         self.assertEqual([x["session"] for x in sessions.sessions(logs, "w")], ["s9"])  # a log made again starts afresh
 
+    def test_a_jobs_stretches_follow_its_prompts_across_jobs_workers_and_restarts(self):
+        from acppool import sessions
+        logs = Path(tempfile.mkdtemp(prefix="acppool-"))
+        self.addCleanup(shutil.rmtree, logs, True)
+
+        def log(name: str, lines: list[dict], hour: int) -> None:
+            (logs / f"{name}.jsonl").write_text("".join(json.dumps({"at": f"2026-11-27T{hour}:00:{i:02d}+00:00", **e}) + "\n"
+                                                        for i, e in enumerate(lines)))
+
+        def job(name: str) -> dict:
+            return {"kind": "prompt", "text": name, "job": {"name": name}}
+
+        say = [{"kind": "message", "text": t} for t in ("a", "b", "c", "d", "e", "f")]
+        log("w", [{"kind": "session", "session": "s1", "why": "start"}, job("j0"), say[0], job("j1"), say[1],
+                  {"kind": "prompt", "text": "an answer"}, say[2], job("j2"), say[3], job("j1"), say[4],
+                  {"kind": "session", "session": "s1", "why": "resume"}, say[5],
+                  {"kind": "session", "session": "s3", "why": "start"}, job("j9")], 10)
+        log("v", [{"kind": "session", "session": "s5", "why": "start"}, job("j1"), say[0], job("j2"),
+                  {"kind": "session", "session": "s5", "why": "resume"}, say[1]], 11)
+        got = sessions.job_stretches(logs, "j1")
+        texts = [(g["worker"], g["session"], g["why"], [e.get("text") for e in g["events"]]) for g in got]
+        self.assertEqual(texts, [("w", "s1", "start", ["j1", "b", "an answer", "c"]),
+                                 ("w", "s1", "start", ["j1", "e"]),
+                                 ("w", "s1", "resume", [None, "f"]),  # it was on j1 when the supervisor restarted
+                                 ("v", "s5", "start", ["j1", "a"])])  # v was on j2 by its restart: not j1's
+        self.assertEqual([(g["from"], g["to"]) for g in got],
+                         [(sessions.local("2026-11-27T10:00:03+00:00"), sessions.local("2026-11-27T10:00:07+00:00")),
+                          (sessions.local("2026-11-27T10:00:09+00:00"), None),
+                          (sessions.local("2026-11-27T10:00:11+00:00"), None),
+                          (sessions.local("2026-11-27T11:00:01+00:00"), sessions.local("2026-11-27T11:00:03+00:00"))])
+        self.assertEqual(sessions.job_stretches(logs, "nothing"), [])
+
     def test_the_push_runs_on_any_store_and_the_simplest_app(self):
         from acppool import pool, push
 

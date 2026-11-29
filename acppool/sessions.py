@@ -108,6 +108,39 @@ def of_job(logs: Path, name: str) -> list[dict]:
     return [s for s in every if s["session"] in ids]
 
 
+def _stretch(s: dict, frm: str | None, to: str | None, events: list[dict]) -> dict:
+    return {**s, "from": frm, "to": to, "events": events}
+
+
+def job_stretches(logs: Path, job: str) -> list[dict]:
+    """What the agents did on a job, by its name: each stretch of a session the job was current in, oldest first.
+    A job is current from its prompt to the next prompt of another job (prompts without a job, an answer or a
+    message, stay in it), and a session taken up again after a restart (`why` resume) carries on the job it was on.
+    Each stretch has its session's fields (as `all_sessions` gives them, `worker` included), its own `from` and `to`
+    (local times; `to` None: to the session's end) and its `events`, the log's, for `client.steps` or `fold`."""
+    out, on = [], {}  # on: the job each session id was last on, carried into the session that resumes it
+    for s in of_job(logs, job):
+        cur = on.get(s["session"]) if s["why"] == "resume" else None
+        start = 0 if cur == job else None
+        frm = s["at"] if cur == job else None
+        events = read(logs, s["worker"], s)
+        for i, e in enumerate(events):
+            if e.get("kind") != "prompt" or not isinstance(e.get("job"), dict):
+                continue
+            name = e["job"].get("name")
+            if name == job and start is None:
+                start, frm = i, local(e["at"])
+            elif name != job and start is not None:
+                out.append(_stretch(s, frm, local(e["at"]), events[start:i]))
+                start = None
+            cur = name
+        if start is not None:
+            out.append(_stretch(s, frm, None, events[start:]))
+        if s["session"]:
+            on[s["session"]] = cur
+    return out
+
+
 def resumable(logs: Path, job: str, worker: str, agents: dict[str, dict]) -> dict | None:
     """The job's latest session, when the worker can take it up again: the same folder and agent, and no agent's
     session now (its own included, where taking it up changes nothing). Agents as the supervisor's status gives them."""
