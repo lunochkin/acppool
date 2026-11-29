@@ -18,4 +18,7 @@ export const SmallButton = ({ className, variant = "outline", ...p }: ComponentP
   <Button size="sm" variant={variant} {...p} className={cn("h-7 px-2.5 text-xs", variant === "outline" && "bg-card", className)} />;
 
 // a time of day, its full date on hover
-export const Clock = ({ at, className }: { at: string; className?: string }) => <span className={cn("cursor-help tabular-nums", className)} title={stamp(at)}>{clock(at)}</span>;
+// a time of day, its full date on hover; a step's time is its time of day alone (its turn keeps the date)
+export const Clock = ({ at, className }: { at: string; className?: string }) => /^\d\d:\d\d/.test(at)
+  ? <span className={cn("tabular-nums", className)}>{at.slice(0, 5)}</span>
+  : <span className={cn("cursor-help tabular-nums", className)} title={stamp(at)}>{clock(at)}</span>;

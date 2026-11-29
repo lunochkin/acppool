@@ -31,8 +31,9 @@ export function NeedsYou({ w, extra, question }: { w: Worker; extra?: ReactNode;
 export interface Need { kind: string; text: ReactNode; actions?: ReactNode }
 
 // one worker that waits on you, in a list of them: who and what on the left, the question or the request, its answers
-export function NeedRow({ w, extra, onChoose, onOpen, said, who }: {
+export function NeedRow({ w, extra, onChoose, onOpen, said, who, job }: {
   w: Worker; extra?: Need | null; onChoose?: (key: string, text: string) => void; onOpen: (name: string) => void; said?: string; who?: ReactNode;
+  job?: (j: NonNullable<Worker["job"]>) => ReactNode;  // the job it is on, under what waits: its title (jobTitle) else
 }) {
   const p = pool(), permitting = usePending(w.name, "permit"), going = usePending(w.name, "continue"), answering = usePending(w.name, "answer");
   const busy = permitting || going || answering;
@@ -54,7 +55,7 @@ export function NeedRow({ w, extra, onChoose, onOpen, said, who }: {
   return <div className={cn("grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-lg border border-l-[3px] bg-card px-4 py-2.5 text-ui", purple ? "border-l-queued" : blue ? "border-l-ready" : "border-l-asking")}>
     <div className="row-span-2"><button className="font-semibold hover:underline" style={who ? undefined : { color: `hsl(${p.hue(w.name)} 55% 42%)` }} onClick={() => onOpen(w.name)}>{who ?? w.name}</button>
       <div className={cn("text-xs font-medium", purple ? "text-queued" : blue ? "text-ready" : "text-asking")}>{need.kind}{q ? <>, <span title={q.at}>{ago(q.at)}</span></> : null}</div></div>
-    <div className="min-w-0"><div className="line-clamp-3 leading-snug">{need.text}</div>{w.job && <div className="mt-0.5 text-xs text-muted-foreground">{w.job.kind} <code>{w.job.name}</code></div>}</div>
+    <div className="min-w-0"><div className="line-clamp-3 leading-snug">{need.text}</div>{w.job && <div className="mt-0.5 text-xs text-muted-foreground">{job ? job(w.job) : <>on {p.inline(p.jobTitle(w.job))}</>}</div>}</div>
     <div className="flex min-w-0 flex-wrap items-center gap-1.5 [&_.bg-primary_code]:bg-primary-foreground/20 [&_.bg-primary_code]:text-current">{need.actions}
       <SmallButton variant="ghost" className="ml-auto" onClick={() => onOpen(w.name)}>Open →</SmallButton></div></div>;
 }
