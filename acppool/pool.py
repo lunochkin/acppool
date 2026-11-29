@@ -144,7 +144,14 @@ def join(store: Store, taken: set[str], cwd: str, agent: str = "claude", names: 
     """A new member, under a name free in the pool and not in `taken`; the supervisor starts its agent."""
     with store.changing() as pool:
         free = [n for n in names if n not in pool and n not in taken]
-        name = random.choice(free) if free else f"{random.choice(names)}-{len(pool) + 2}"
+        if free:
+            name = random.choice(free)
+        else:
+            base, suffix = random.choice(names), len(pool) + 2
+            name = f"{base}-{suffix}"
+            while name in pool or name in taken:
+                suffix += 1
+                name = f"{base}-{suffix}"
         pool[name] = {"name": name, "joined": now(), "cwd": cwd, "agent": agent, "job": None, "queue": [], "inbox": [],
                       "question": None}
     return name
@@ -178,7 +185,7 @@ def ask(store: Store, name: str, text: str, options: list[str] | None = None, re
     the answer is its next prompt."""
     with store.changing() as pool:
         w = member(pool, name)
-        w["question"] = {"text": text, "at": now(), "answer": None, "options": options or [], "recommend": recommend,
+        w["question"] = {"id": uuid.uuid4().hex, "text": text, "at": now(), "answer": None, "options": options or [], "recommend": recommend,
                          **({"parts": parts} if parts else {})}
 
 
@@ -346,7 +353,7 @@ def status(w: dict, a: dict | None) -> str:
     state = a.get("state")
     if state == "failed":
         return "failed"
-    if state in ("starting", "crashed"):
+    if state in ("starting", "crashed", "switching"):
         return "starting"
     if a.get("permission"):
         return "approve"

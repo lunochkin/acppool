@@ -10,7 +10,6 @@ The supervisor is examples/agentd.py, started here when none answers; it outlive
 
 import datetime
 import json
-import mimetypes
 import os
 import subprocess
 import sys
@@ -168,11 +167,14 @@ def task_act(body: dict) -> dict:
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, data, code: int = 200, kind: str = "application/json") -> None:
+    def reply(self, data, code: int = 200, kind: str = "application/json", *, download: bool = False) -> None:
         body = data if isinstance(data, bytes) else json.dumps(data).encode()
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
+        if download:
+            self.send_header("Content-Disposition", "attachment")
+            self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
@@ -193,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/timeline":
             return self.reply(timeline(q.get("name", "")))
         if url.path.startswith("/uploads/") and (f := UPLOADS.path_of(url.path.rsplit("/", 1)[1])):
-            return self.reply(f.read_bytes(), kind=mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+            return self.reply(f.read_bytes(), kind="application/octet-stream", download=True)
         f = (DIST / url.path.lstrip("/")).resolve()
         if url.path == "/" or not f.is_file() or DIST not in f.parents:
             f = DIST / "index.html"

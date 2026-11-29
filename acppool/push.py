@@ -20,7 +20,8 @@ LOCK = threading.Lock()  # one advance at a time, so two never send one agent tw
 
 
 class Supervisor(Protocol):
-    def call(self, op: str, **args) -> dict: ...
+    def call(self, op: str, **args) -> dict:
+        """Forward to client.call, including dispatch IDs and the local before_reset callback."""
 
     def agents(self) -> dict[str, dict]: ...
 
@@ -195,8 +196,7 @@ def next_from_queue(app: App, me: str) -> bool:
     return item is not None
 
 
-def _acknowledge(worker: dict, sent: list[dict]) -> None:
-    ids = {m["id"] for m in sent}
+def _acknowledge(worker: dict, ids: set[str]) -> None:
     worker["inbox"] = [m for m in worker["inbox"] if m.get("id") not in ids]
 
 
@@ -209,6 +209,10 @@ def advance(app: App, name: str) -> str:
         w, a = app.store.read().get(name), app.supervisor.agents().get(name)
         if not w or not a or a.get("state") != "idle" or a.get("permission"):
             return ""
+        if w["job"] and w["job"].get("_dispatch"):
+            if w.get("held"):
+                return ""
+            return _deliver_job(app, name, w["job"]["_dispatch"])
         q = w["question"]
         if q and q["answer"] is None:
             return ""
@@ -219,7 +223,10 @@ def advance(app: App, name: str) -> str:
             else:
                 said = f'The answer to your question "{q["text"]}": {q["answer"]}'
             if send(app, name, said):
-                pool.mark(app.store, name, "question", None)
+                with app.store.changing() as members:
+                    current = members.get(name)
+                    if current and current["question"] == q:
+                        current["question"] = None
                 return "answer"
             return ""
         if w["inbox"]:
@@ -237,7 +244,7 @@ def advance(app: App, name: str) -> str:
                 return send_job(app, name, w, w["job"], said)
             if send(app, name, said):
                 with app.store.changing() as members:
-                    _acknowledge(members[name], w["inbox"])
+                    _acknowledge(members[name], {m["id"] for m in w["inbox"]})
                 return "messages"
             return ""
         if w.get("waiting"):  # a run in the background: nothing else until its process ends
@@ -310,6 +317,9 @@ def send_job(app: App, name: str, w: dict, job: dict, said: str = "") -> str:
     """The job's brief to the agent, after a fresh session or an earlier one the app finds, where its run changes; with
     said, the human's messages after it, in the same prompt. Returns "job", or "" when it could not be sent."""
     run, brief = app.run_of(job), job["brief"]
+    head = app.preamble(name)
+    before = app.snapshot(w) if "before" not in job else None
+    marks = dict(app.marks(name, head))
     if w.get("run") != run:
         again = app.resumable(job, name)
         try:
@@ -325,18 +335,36 @@ def send_job(app: App, name: str, w: dict, job: dict, said: str = "") -> str:
                 app.record("clear", name, f"a fresh session for {run}")
         except RuntimeError:
             return ""
-    head = app.preamble(name)
-    before = app.snapshot(w) if "before" not in job else None
-    if not send(app, name, (head + SEP if head else "") + brief + (SEP + said if said else ""),
-                {"kind": job["kind"], "name": job["name"], "run": run, **({"mode": job["mode"]} if job.get("mode") else {})}):
+    dispatch = {
+        "id": uuid.uuid4().hex,
+        "text": (head + SEP if head else "") + brief + (SEP + said if said else ""),
+        "job": {"kind": job["kind"], "name": job["name"], "run": run, **({"mode": job["mode"]} if job.get("mode") else {})},
+        "marks": marks, "before": before,
+        "messages": [m["id"] for m in w["inbox"]] if said else [],
+    }
+    with app.store.changing() as members:
+        current = members.get(name)
+        if not current or current["job"] != job or current.get("held"):
+            return ""
+        current["job"]["_dispatch"] = dispatch
+    return _deliver_job(app, name, dispatch)
+
+
+def _deliver_job(app: App, name: str, dispatch: dict) -> str:
+    """Retry the exact prepared prompt until the supervisor acknowledges its dispatch ID."""
+    try:
+        app.supervisor.call("prompt", name=name, text=dispatch["text"], job=dispatch["job"], dispatch=dispatch["id"])
+    except RuntimeError:
         return ""
-    with app.store.changing() as p:
-        if name in p and p[name]["job"]:
-            p[name]["job"]["taken"], p[name]["run"] = pool.now(), run
-            p[name].update(app.marks(name, head))
-            p[name]["job"].pop("await", None)
-            if before is not None:
-                p[name]["job"].setdefault("before", before)
-        if said and name in p:
-            _acknowledge(p[name], w["inbox"])
+    with app.store.changing() as members:
+        w = members.get(name)
+        job = w and w["job"]
+        if job and (job.get("_dispatch") or {}).get("id") == dispatch["id"]:
+            del job["_dispatch"]
+            job["taken"], w["run"] = pool.now(), dispatch["job"]["run"]
+            job.pop("await", None)
+            if dispatch["before"] is not None:
+                job.setdefault("before", dispatch["before"])
+            w.update(dispatch["marks"])
+            _acknowledge(w, set(dispatch["messages"]))
     return "job"

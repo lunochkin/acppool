@@ -174,6 +174,9 @@ class Agent:
         self.chrome = chrome  # Claude in Chrome: the person's own browser, so only when asked for
         self.session, self.state, self.since, self.error = session, "starting", now(), None
         self.permissions: dict[str, dict] = {}
+        self.dispatches: set[str] | None = None
+        self.target_session: str | None = None
+        self.switching = False  # hold the reservation even if the adapter crashes and changes state
         self.restart_task: asyncio.Task | None = None
         self.images = False  # whether its adapter reads images in a prompt, as it said on initialize
         self.loads = False  # whether its adapter loads a session, for one that cannot resume it
@@ -376,11 +379,34 @@ class Agent:
             if self.conn:
                 await self.conn.close()  # a half-opened adapter would outlive the supervisor: its own process group
 
-    async def prompt(self, text: str, job: dict | None = None) -> dict:
+    def accepted_dispatches(self) -> set[str]:
+        """Restore prompt receipts from the event log once, including after a supervisor restart."""
+        if self.dispatches is None:
+            accepted = set()
+            path = self.config.logs / f"{self.name}.jsonl"
+            if path.exists():
+                with path.open("rb") as log:
+                    for line in log:
+                        if b'"dispatch":' not in line:
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if event.get("kind") == "prompt" and event.get("dispatch"):
+                            accepted.add(event["dispatch"])
+            self.dispatches = accepted
+        return self.dispatches
+
+    async def prompt(self, text: str, job: dict | None = None, dispatch: str | None = None) -> dict:
         """A turn; a job's prompt names the job, so a session's log says which work it did."""
+        if dispatch and dispatch in self.accepted_dispatches():
+            return {}
         if self.state != "idle":
             raise RuntimeError(f"{self.name} is {self.state}: steer it, or wait for its turn to end")
-        self.record("prompt", text=text, **({"job": job} if job else {}))
+        self.record("prompt", text=text, **({"job": job} if job else {}), **({"dispatch": dispatch} if dispatch else {}))
+        if dispatch:
+            self.accepted_dispatches().add(dispatch)
         self.last = {"began": now(), "stop": None}
         self.set("busy")
         spawn(self.turn(text))
@@ -450,33 +476,54 @@ class Agent:
             self.set("asking" if self.permissions else "busy")
         return {}
 
-    async def reset(self, why: str = "clear", run: str = "") -> dict:
-        """A fresh session in the same adapter: the context starts empty. Why: a clear asked for, or a job of another run."""
+    async def reset(self, why: str = "clear", run: str = "", before_reset=None) -> dict:
+        """Reserve the idle worker through undo, session creation and release of the old session."""
         if self.state != "idle":
             raise RuntimeError(f"{self.name} is {self.state}: cancel its turn first")
+        self.switching = True
+        self.set("switching")
         old = self.session
-        await self.close(old)
-        self.session = await self.new_session()
-        self.began(why, previous=old, run=run)
-        self.usage, self.spent = {}, 0.0
-        self.set("idle")
-        return {"session": self.session}
+        try:
+            if before_reset:
+                await before_reset()
+                if self.state != "switching":
+                    raise RuntimeError("worker changed during reset")
+            session = await self.new_session()
+            self.session = session
+            await self.close(old)
+            self.began(why, previous=old, run=run)
+            self.usage, self.spent = {}, 0.0
+            return {"session": session}
+        finally:
+            self.switching = False
+            if self.state == "switching":
+                self.set("idle")
 
     async def resume(self, session: str, run: str = "") -> dict:
-        """An earlier session, this agent's or another's, taken up again in place of its own; resumed before the
-        current one is closed, so one that cannot be leaves it as it was."""
         if self.state != "idle":
             raise RuntimeError(f"{self.name} is {self.state}: cancel its turn first")
         if session == self.session:
             return {"session": session}
-        await self.restore(session)
-        await self.configure(session)
-        old, self.session = self.session, session
-        await self.close(old)
-        self.began("resume", previous=old, run=run)
-        self.usage, self.spent = {}, None
-        self.set("idle")
-        return {"session": session}
+        self.target_session = session
+        self.switching = True
+        self.set("switching")
+        try:
+            await self.restore(session)
+            try:
+                await self.configure(session)
+            except Exception:
+                await self.close(session)
+                raise
+            old, self.session = self.session, session
+            await self.close(old)
+            self.began("resume", previous=old, run=run)
+            self.usage, self.spent = {}, None
+            return {"session": session}
+        finally:
+            self.target_session = None
+            self.switching = False
+            if self.state == "switching":
+                self.set("idle")
 
     async def close(self, session: str | None) -> None:
         try:
@@ -563,7 +610,7 @@ class Supervisor:
             agent.set("failed", str(e))
             await agent.stop()
 
-    async def handle(self, req: dict) -> dict:
+    async def handle(self, req: dict, before_reset=None) -> dict:
         op, name = req.get("op"), req.get("name")
         if op == "status":
             return {"agents": {n: a.public() for n, a in self.agents.items()}}
@@ -585,6 +632,8 @@ class Supervisor:
         agent = self.agents.get(name)
         if not agent:
             raise RuntimeError(f"no agent {name}")
+        if agent.switching:
+            raise RuntimeError(f"{name} is switching sessions")
         if op == "stop":
             await agent.stop()
             agent.record("stopped")
@@ -594,17 +643,17 @@ class Supervisor:
         if agent.state in ("starting", "crashed", "failed"):
             raise RuntimeError(f"{name} is {agent.state}" + (f": {agent.error}" if agent.error else ""))
         if op == "prompt":
-            return await agent.prompt(req["text"], req.get("job"))
+            return await agent.prompt(req["text"], req.get("job"), req.get("dispatch"))
         if op == "steer":
             return await agent.steer(req["text"])
         if op == "cancel":
             return await agent.cancel()
         if op == "answer":
             return await agent.answer(req["option"])
-        if op == "reset":
-            return await agent.reset(req.get("why") or "clear", req.get("run") or "")
+        if op == "reset" or (op == "reserved_reset" and before_reset):
+            return await agent.reset(req.get("why") or "clear", req.get("run") or "", before_reset)
         if op == "resume":
-            if any(a.session == req["session"] for n, a in self.agents.items() if n != name):
+            if any(req["session"] in (a.session, a.target_session) for n, a in self.agents.items() if n != name):
                 raise RuntimeError(f"{req['session']} is another agent's session now")
             return await agent.resume(req["session"], req.get("run") or "")
         if op == "chrome":
@@ -612,14 +661,24 @@ class Supervisor:
         raise RuntimeError(f"unknown op {op}")
 
     async def client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        async def wait_for_undo():
+            writer.write(b'{"reserved":true}\n')
+            await writer.drain()
+            line = await reader.readline()
+            if not line or json.loads(line) != {"commit": True}:
+                raise RuntimeError("reset reservation released")
+
         try:
             while line := await reader.readline():
                 try:
-                    reply = {"ok": True, **await self.handle(json.loads(line))}
+                    req = json.loads(line)
+                    reply = {"ok": True, **await self.handle(req, wait_for_undo if req.get("op") == "reserved_reset" else None)}
                 except Exception as e:
                     reply = {"ok": False, "error": str(e) or type(e).__name__}
                 writer.write((json.dumps(reply) + "\n").encode())
                 await writer.drain()
+        except ConnectionError:
+            pass  # a disconnected reset client releases its reservation in reset()
         finally:
             writer.close()
 

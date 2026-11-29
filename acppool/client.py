@@ -5,16 +5,20 @@ import json
 import re
 import socket
 from pathlib import Path
+from typing import Callable
 
 from acppool.sessions import unwrapped
 
 OPS = {"status", "start", "prompt", "steer", "cancel", "answer", "reset", "resume", "chrome", "stop"}
 
 
-def call(path: Path, op: str, timeout: float = 180, **args) -> dict:
-    """One command to the supervisor; its answer, or a RuntimeError with its reason."""
+def call(path: Path, op: str, timeout: float = 180, *, before_reset: Callable[[], None] | None = None, **args) -> dict:
+    """One command to the supervisor. For reset, before_reset runs locally while the idle agent is reserved.
+    Returning commits the session switch. Raising closes the connection and releases the worker."""
     if op not in OPS:
         raise ValueError(f"unknown op {op}")
+    if before_reset is not None and op != "reset":
+        raise ValueError("before_reset requires reset")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
@@ -22,9 +26,14 @@ def call(path: Path, op: str, timeout: float = 180, **args) -> dict:
     except (FileNotFoundError, ConnectionRefusedError):
         raise RuntimeError("the agents' supervisor is not running") from None
     with s, s.makefile("rwb") as f:
-        f.write((json.dumps({"op": op, **args}) + "\n").encode())
+        f.write((json.dumps({"op": "reserved_reset" if before_reset is not None else op, **args}) + "\n").encode())
         f.flush()
         line = f.readline()
+        if before_reset is not None and line and json.loads(line).get("reserved"):
+            before_reset()  # an exception closes this connection and releases the reservation
+            f.write(b'{"commit":true}\n')
+            f.flush()
+            line = f.readline()
     if not line:
         raise RuntimeError("the agents' supervisor closed the connection")
     reply = json.loads(line)

@@ -155,6 +155,7 @@ class Library(unittest.TestCase):
         pool.queue(store, w, "job", "a", note="first")
         pool.queue(store, w, "job", "b")
         self.assertEqual(push.advance(app, w), "job")
+        self.assertTrue(sup.sent[-1][1].pop("dispatch"))
         self.assertEqual(sup.sent[-1], ("prompt", {"name": "w", "text": "a", "job": {"kind": "job", "name": "a", "run": "a"}}))
         self.assertEqual(store.read()[w]["job"]["note"], "first")  # the app's own fields, carried as given
         self.assertEqual(push.advance(app, w), "job")  # one turn, its own run: the next job in a fresh session
@@ -227,6 +228,8 @@ class Library(unittest.TestCase):
 
             def call(self, op, **args):
                 self.sent.append(op)
+                if "before_reset" in args:
+                    args["before_reset"]()
                 return {}
 
             def agents(self):
@@ -388,6 +391,72 @@ class Library(unittest.TestCase):
         self.assertTrue(store.read()["b"]["job"]["taken"])
         app.brief = lambda item, worker: "recovered"
         self.assertEqual(push.advance(app, "a"), "job")
+
+    def test_join_skips_occupied_suffixes_after_a_worker_leaves(self):
+        from acppool import pool
+        store = pool.MemoryStore()
+        def join(taken=()):
+            return pool.join(store, set(taken), "/tmp", names=["ada"])
+        join()
+        removed, existing = join(), join()
+        pool.assign(store, existing, "task", "keep", "do this")
+        pool.leave(store, removed)
+        self.assertEqual(join(["ada-5"]), "ada-6")
+        self.assertEqual(store.read()[existing]["job"]["name"], "keep")
+
+    def test_retry_keeps_the_prepared_job_and_explicit_queued_brief(self):
+        from unittest.mock import Mock
+        from acppool import control, pool, push
+        store, sup = pool.MemoryStore(), Mock()
+        w = pool.join(store, set(), "/tmp", names=["w"])
+        app = push.App(store, sup)
+        sup.agents.return_value = {w: {"state": "busy"}}
+        control.give(app, w, {"kind": "task", "name": "42", "brief": "custom instructions"})
+        sup.agents.return_value = {w: {"state": "idle"}}
+        app.marks = Mock(side_effect=ValueError("cannot prepare marks"))
+        with self.assertRaisesRegex(ValueError, "cannot prepare"):
+            push.advance(app, w)
+        sup.call.assert_not_called()
+        app.marks.side_effect = None
+        app.marks.return_value = {"label": "saved"}
+        sup.call.side_effect = [RuntimeError("lost acknowledgment"), {}]
+        self.assertEqual(push.advance(app, w), "")
+        self.assertEqual(push.advance(push.App(store, sup), w), "job")
+        first, retry = sup.call.call_args_list
+        self.assertEqual(first, retry)
+        self.assertEqual(first.kwargs["text"], "custom instructions")
+        self.assertTrue(first.kwargs["dispatch"])
+        self.assertEqual(store.read()[w]["label"], "saved")
+
+    def test_answer_delivery_preserves_a_followup_question(self):
+        from unittest.mock import Mock
+        from acppool import pool, push
+        store, sup = pool.MemoryStore(), Mock()
+        name = pool.join(store, set(), "/tmp", names=["w"])
+        pool.ask(store, name, "Continue?")
+        first = store.read()[name]["question"]["id"]
+        pool.answer(store, name, "yes")
+        sup.agents.return_value = {name: {"state": "idle"}}
+        sup.call.side_effect = lambda *args, **kwargs: pool.ask(store, name, "Continue?")
+        self.assertEqual(push.advance(push.App(store, sup), name), "answer")
+        followup = store.read()[name]["question"]
+        self.assertNotEqual(followup["id"], first)
+        self.assertIsNone(followup["answer"])
+
+    def test_reset_timeout_leaves_work_and_files_alone(self):
+        from unittest.mock import Mock, patch
+        from acppool import control, pool, push
+        store, sup = pool.MemoryStore(), Mock()
+        name = pool.join(store, set(), "/tmp", names=["w"])
+        pool.assign(store, name, "task", "j", "brief")
+        app = push.App(store, sup)
+        app.undo = Mock()
+        sup.agents.return_value = {name: {"state": "busy"}}
+        with patch("acppool.control.time.sleep"), self.assertRaisesRegex(ValueError, "did not stop"):
+            control.reset(app, name)
+        sup.call.assert_called_once_with("cancel", name=name)
+        app.undo.assert_not_called()
+        self.assertEqual(store.read()[name]["job"]["name"], "j")
 
     def test_a_sqlite_store_writes_a_change_whole_or_not_at_all(self):
         from acppool import pool

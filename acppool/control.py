@@ -39,6 +39,8 @@ def _stop_turn(app: App, name: str) -> None:
             if (app.supervisor.agents().get(name) or {}).get("state") == "idle":
                 break
             time.sleep(0.25)
+        else:
+            raise ValueError(f"{name} did not stop within 15 seconds")
 
 
 def give(app: App, name: str, item: dict, why: str = "", said: str = "") -> int:
@@ -53,6 +55,8 @@ def give(app: App, name: str, item: dict, why: str = "", said: str = "") -> int:
         return 0
     if _status(app, w) == "gone":
         raise ValueError(f"{name} is gone; its session ended")
+    if item.get("brief"):
+        extra["brief"] = item["brief"]
     place = pool.queue(app.store, name, item["kind"], item["name"], **extra)
     app.record("queue", name, (why + ", " if why else "") + f"{place} in its queue{said}", {**item, "place": place})
     return place
@@ -70,7 +74,7 @@ def move(app: App, name: str, item: str, to: str) -> str:
     found = src["job"] if from_job else next((x for x in src["queue"] if x["name"] == item), None)
     if found is None:
         raise ValueError(f"{name} does not hold {item}")
-    if from_job and found.get("taken"):
+    if from_job and (found.get("taken") or found.get("_dispatch")):
         raise ValueError(f"{name} has started {item}; stop it first, then give it")
     fields = ("at", "taken", "await", "before", "ended") if from_job else ("at",)
     moved = {k: v for k, v in found.items() if k not in fields}
@@ -179,11 +183,12 @@ def clear(app: App, name: str) -> None:
     if w["question"] and w["question"]["answer"] is None:  # asked in the session just cleared: nobody there to read an answer
         pool.mark(app.store, name, "question", None)
         app.record("withdraw", name, "it went with the cleared session")
-    if w["job"] and w["job"].get("taken"):
+    if w["job"] and (w["job"].get("taken") or w["job"].get("_dispatch")):
         # as Claude Code's /clear: nothing is sent; the job goes with the human's next message (its run is the same, so
         # nothing clears it again)
         with app.store.changing() as p:
             p[name]["job"].pop("taken", None)
+            p[name]["job"].pop("_dispatch", None)
             p[name]["job"]["await"] = True
             p[name]["job"]["brief"] = app.cleared(p[name]["job"]) + p[name]["job"]["brief"]
     push.advance(app, name)
@@ -197,8 +202,19 @@ def reset(app: App, name: str) -> str:
         raise ValueError(f"{name} holds no job")
     job = w["job"]
     _stop_turn(app, name)
-    logged, said = app.undo(name, w)
-    supervisor(app, "reset", name=name, why="reset")
+    undone = None
+
+    def undo():
+        nonlocal undone
+        current = _member(app, name)
+        if current["job"] != job:
+            raise ValueError(f"{name}'s job changed before reset")
+        undone = app.undo(name, current)
+
+    supervisor(app, "reset", name=name, why="reset", before_reset=undo)
+    if undone is None:
+        raise ValueError("the supervisor did not reserve the worker for undo")
+    logged, said = undone
     queued = [x["name"] for x in w.get("queue", [])]
     with app.store.changing() as p:
         m = p[name]

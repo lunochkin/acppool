@@ -24,7 +24,8 @@ export function NeedsYou({ w, extra, question }: { w: Worker; extra?: ReactNode;
   return <div className="mt-1"><div className="grid gap-2">
     <Down w={w} /><PermissionAsk w={w} /><Stopped w={w} /><Cleared w={w} /><Running w={w} />{extra}
     {asking && <Callout tone="asking" className="grid gap-1 px-3.5 py-2.5"><Warn strong>{w.name} asks you</Warn>
-      {question ?? <QuestionCard q={w.question!} onChoose={(k, t) => void answer(w, k, t)} />}
+      {question ?? <QuestionCard key={asking.id || asking.at} q={asking} onChoose={(k, t) => void answer(w, k, t)}
+        onAnswers={(answers) => void pool().act(w.name, "answer", answers.map((text, i) => `${i + 1}. ${text}`).join("\n"), `Answered ${w.name}`)} />}
       <span className="text-xs text-muted-foreground">Choose, or write your own answer below; with a choice, what you write is added as a note.</span></Callout>}</div></div>;
 }
 

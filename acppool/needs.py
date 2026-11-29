@@ -54,7 +54,7 @@ def needs(workers: list[dict], last_words: Callable[[str], str]) -> list[dict]:
         elif w["status"] == "asking":
             q = w["question"]
             opts, rec = options(q)
-            out.append({"kind": "ask", "key": f"{n}|ask|{q.get('at', '')}", "worker": w, "text": q["text"], "options": opts, "recommend": rec})
+            out.append({"kind": "ask", "key": f"{n}|ask|{q.get('id') or q.get('at', '')}", "worker": w, "text": q["text"], "options": opts, "recommend": rec})
         elif w["status"] == "replied":
             out.append({"kind": "turn", "key": f"{n}|turn|{(live.get('turn') or {}).get('began', '')}", "worker": w,
                         "text": last_words(n), "options": [], "recommend": None})

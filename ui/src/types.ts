@@ -5,7 +5,7 @@
 export interface Job { kind: string; name: string; at: string; brief?: string; note?: string; run?: string; taken?: string; mode?: string }
 // one of several questions asked together
 export interface QPart { text: string; options: string[]; recommend: string | null }
-export interface Question { text: string; at: string; answer: string | null; options: string[]; recommend: string | null; parts?: QPart[] }
+export interface Question { id?: string; text: string; at: string; answer: string | null; options: string[]; recommend: string | null; parts?: QPart[] }
 // a permission the agent asks before a tool runs, and the choices its agent offers
 export interface Permission { call?: string | null; tool: string | null; options: { id: string; name: string | null; kind: string | null }[] }  // call: the tool call it asks about
 // the agent as its supervisor keeps it: null once it is not running

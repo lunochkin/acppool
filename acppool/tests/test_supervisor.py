@@ -53,6 +53,68 @@ class Supervising(SupervisorCase):
         self.state("idle")
         self.assertEqual(self.log()[-1]["stop"], "cancelled")
 
+    def test_dispatch_retry_after_supervisor_restart_is_acknowledged_once(self):
+        self.call("prompt", name="w", text="first", dispatch="one")
+        self.state("idle")
+        self.call("prompt", name="w", text="second", dispatch="two")
+        self.state("idle")
+        self.halt()
+        self.serve()
+        self.state("idle")
+        self.call("prompt", name="w", text="first", dispatch="one")
+        self.assertEqual([e["dispatch"] for e in self.log() if e["kind"] == "prompt"], ["one", "two"])
+
+    def test_reset_reserves_worker_for_undo_and_releases_on_disconnect(self):
+        def check_reserved():
+            self.assertEqual(self.live()["w"]["state"], "switching")
+            for op, args in [("prompt", {"text": "other"}), ("resume", {"session": "other"}), ("reset", {})]:
+                with self.assertRaisesRegex(RuntimeError, "switching"):
+                    self.call(op, name="w", **args)
+        def refuse():
+            check_reserved()
+            raise ValueError("undo failed")
+        old = self.live()["w"]["session"]
+        with self.assertRaisesRegex(ValueError, "undo failed"):
+            self.call("reset", name="w", before_reset=refuse)
+        self.state("idle")
+        self.assertEqual(old, self.live()["w"]["session"])
+        new = self.call("reset", name="w", before_reset=check_reserved)["session"]
+        self.assertNotEqual(old, new)
+        self.state("idle")
+
+    def test_resume_reserves_the_worker_and_target_until_restore_finishes(self):
+        import asyncio
+        from unittest.mock import Mock
+
+        async def overlap():
+            sup = supervisor.Supervisor(self.config)
+            sup.save = Mock()
+            for name in ("first", "second"):
+                agent = supervisor.Agent(sup, name, "fake", self.dir.name, session=name)
+                sup.agents[name] = agent
+                agent.state = "idle"
+            started, release = asyncio.Event(), asyncio.Event()
+            async def restore(session):
+                started.set()
+                await release.wait()
+                raise RuntimeError("restore failed")
+            sup.agents["first"].restore = restore
+            task = asyncio.create_task(sup.handle({"op": "resume", "name": "first", "session": "target"}))
+            await started.wait()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "switching"):
+                    await sup.handle({"op": "prompt", "name": "first", "text": "other"})
+                with self.assertRaisesRegex(RuntimeError, "another agent"):
+                    await sup.handle({"op": "resume", "name": "second", "session": "target"})
+            finally:
+                release.set()
+            with self.assertRaisesRegex(RuntimeError, "restore failed"):
+                await task
+            self.assertEqual(sup.agents["first"].session, "first")
+            self.assertEqual(sup.agents["first"].state, "idle")
+            self.assertIsNone(sup.agents["first"].target_session)
+        asyncio.run(overlap())
+
     def test_a_permission_waits_for_its_answer(self):
         self.call("prompt", name="w", text="ask")
         self.state("asking")
