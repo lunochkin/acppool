@@ -15,6 +15,7 @@ import random
 import sqlite3
 import subprocess
 import threading
+import uuid
 from pathlib import Path
 from typing import ContextManager, Iterator, Protocol
 
@@ -306,23 +307,27 @@ def pick(store: Store, name: str, judge) -> tuple[dict | None, list[dict]]:
         w = member(pool, name)
         if w["job"]:
             return None, []
-        kept, dropped, chosen = [], [], None
-        for item in w.get("queue", []):
-            verdict = "keep" if chosen else judge(item)
-            if verdict == "take":
-                chosen = item
-            elif verdict == "drop":
-                dropped.append(item)
-            else:
-                kept.append(item)
-        w["queue"] = kept
+        chosen, dropped, w["queue"] = select(w.get("queue", []), judge)
         return chosen, dropped
+
+
+def select(queue: list[dict], judge) -> tuple[dict | None, list[dict], list[dict]]:
+    kept, dropped, chosen = [], [], None
+    for item in queue:
+        verdict = "keep" if chosen else judge(item)
+        if verdict == "take":
+            chosen = item
+        elif verdict == "drop":
+            dropped.append(item)
+        else:
+            kept.append(item)
+    return chosen, dropped, kept
 
 
 def message(store: Store, name: str, text: str) -> None:
     """A message kept until it can be delivered (`push.deliver` sends it at once when it can)."""
     with store.changing() as pool:
-        member(pool, name)["inbox"].append({"text": text, "at": now()})
+        member(pool, name)["inbox"].append({"id": uuid.uuid4().hex, "text": text, "at": now()})
 
 
 def replied(w: dict, a: dict) -> bool:

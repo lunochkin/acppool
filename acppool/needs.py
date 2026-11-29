@@ -49,7 +49,7 @@ def needs(workers: list[dict], last_words: Callable[[str], str]) -> list[dict]:
         n, live = w["name"], w.get("live") or {}
         if w["status"] == "approve":
             perm = live.get("permission") or {}
-            out.append({"kind": "permit", "key": f"{n}|permit|{live.get('since', '')}", "worker": w, "text": perm.get("tool") or "",
+            out.append({"kind": "permit", "key": f"{n}|permit|{perm.get('id') or live.get('since', '')}", "worker": w, "text": perm.get("tool") or "",
                         "options": [(o["id"], o.get("name") or o["id"]) for o in perm.get("options") or []], "recommend": None})
         elif w["status"] == "asking":
             q = w["question"]

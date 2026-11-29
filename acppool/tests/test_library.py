@@ -301,6 +301,94 @@ class Library(unittest.TestCase):
         control.remove(app, v)  # its agent went meanwhile
         self.assertNotIn(v, store.read())
 
+    def test_delivery_acknowledges_only_messages_in_the_prompt(self):
+        from unittest.mock import Mock
+        from acppool import pool, push
+
+        for with_job in (False, True):
+            with self.subTest(with_job=with_job):
+                store, sup = pool.MemoryStore(), Mock()
+                w = pool.join(store, set(), "/x", names=["w"])
+                sup.agents.return_value = {w: {"state": "idle"}}
+                if with_job:
+                    pool.assign(store, w, "job", "task", "brief", **{"await": True})
+                # An inbox persisted by an older board, including two identical entries.
+                pool.mark(store, w, "inbox", [{"text": "same", "at": "old"} for _ in range(2)])
+                app = push.App(store, sup)
+                sup.call.side_effect = RuntimeError("busy")
+                self.assertEqual(push.advance(app, w), "")
+                ids = {m["id"] for m in store.read()[w]["inbox"]}
+                self.assertEqual(len(ids), 2)
+                sup.call.side_effect = lambda *args, **kwargs: pool.message(store, w, "same")
+                self.assertEqual(push.advance(app, w), "job" if with_job else "messages")
+                self.assertEqual(sup.call.call_args.kwargs["text"].count("same"), 2)
+                remaining = store.read()[w]["inbox"]
+                self.assertEqual(len(remaining), 1)
+                self.assertNotIn(remaining[0]["id"], ids)
+
+    def test_move_rolls_back_and_preserves_custom_fields(self):
+        from unittest.mock import Mock
+        from acppool import control, pool, push
+
+        store, sup = pool.MemoryStore(), Mock()
+        app = push.App(store, sup)
+        for name in ("a", "b"):
+            pool.join(store, set(), "/x", names=[name])
+            pool.queue(store, name, "task", "same", project={"number": 7})
+        sup.agents.return_value = {n: {"state": "idle"} for n in ("a", "b")}
+        before = store.read()
+        with self.assertRaisesRegex(ValueError, "already has"):
+            control.move(app, "a", "same", "b")
+        self.assertEqual(store.read(), before)
+        pool.unqueue(store, "b", "same")
+        pool.hold(store, "b", True)
+        control.move(app, "a", "same", "b")
+        self.assertEqual(store.read()["b"]["queue"][0]["project"], {"number": 7})
+        control.hold(app, "b", False)
+        self.assertEqual(store.read()["b"]["job"]["project"], {"number": 7})
+
+    def test_queue_changes_during_brief_preparation_are_preserved(self):
+        from unittest.mock import Mock
+        from acppool import pool, push
+
+        store, sup = pool.MemoryStore(), Mock()
+        w = pool.join(store, set(), "/x", names=["w"])
+        sup.agents.return_value = {w: {"state": "idle"}}
+        app = push.App(store, sup)
+        pool.queue(store, w, "task", "a")
+        def requeue(item, worker):
+            pool.queue(store, worker, "task", "b", first=True)
+            return item["name"]
+        app.brief = requeue
+        self.assertEqual(push.advance(app, w), "")
+        self.assertEqual([q["name"] for q in store.read()[w]["queue"]], ["b", "a"])
+        self.assertIsNone(store.read()[w]["job"])
+
+    def test_a_failing_brief_keeps_the_item_and_other_workers_advance(self):
+        from unittest.mock import Mock
+        from acppool import pool, push
+
+        store, sup = pool.MemoryStore(), Mock()
+        for name in ("a", "b"):
+            pool.join(store, set(), "/x", names=[name])
+            pool.queue(store, name, "task", name)
+        sup.agents.return_value = {n: {"state": "idle"} for n in ("a", "b")}
+        app = push.App(store, sup)
+        def brief(item, worker):
+            if worker == "a":
+                raise ValueError("missing brief")
+            return item["name"]
+        app.brief = brief
+        stop, errors = Mock(), []
+        stop.wait.side_effect = [False, True]
+        push.run(lambda: app, stop=stop, on_error=errors.append)
+        self.assertEqual([str(e) for e in errors], ["worker a: missing brief"])
+        self.assertEqual(store.read()["a"]["queue"][0]["name"], "a")
+        self.assertIsNone(store.read()["a"]["job"])
+        self.assertTrue(store.read()["b"]["job"]["taken"])
+        app.brief = lambda item, worker: "recovered"
+        self.assertEqual(push.advance(app, "a"), "job")
+
     def test_a_sqlite_store_writes_a_change_whole_or_not_at_all(self):
         from acppool import pool
         d = Path(tempfile.mkdtemp(prefix="acppool-"))

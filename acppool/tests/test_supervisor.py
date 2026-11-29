@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 
 from acppool import claude, supervisor
 from acppool.tests.base import SupervisorCase
@@ -55,14 +56,46 @@ class Supervising(SupervisorCase):
     def test_a_permission_waits_for_its_answer(self):
         self.call("prompt", name="w", text="ask")
         self.state("asking")
-        self.assertEqual([o["id"] for o in self.live()["w"]["permission"]["options"]], ["yes", "no"])
+        allow, deny = self.live()["w"]["permission"]["options"]
+        self.assertEqual([allow["name"], deny["name"]], ["Allow", "Deny"])
         self.assertEqual(self.live()["w"]["permission"]["call"], "t9")  # the call it asks about, by its id
         with self.assertRaisesRegex(RuntimeError, "no option"):
             self.call("answer", name="w", option="maybe")
-        self.call("answer", name="w", option="yes")
+        self.call("answer", name="w", option=allow["id"])
         self.state("idle")
         self.assertIn("allowed:yes", [e.get("text") for e in self.log()])
         self.assertIsNone(self.live()["w"]["permission"])
+
+    def test_overlap_and_stale_permission_answers(self):
+        self.call("prompt", name="w", text="ask twice")
+        self.until(lambda: sum(e["kind"] == "permission" for e in self.log()) == 2)
+        first = self.live()["w"]["permission"]
+        self.assertEqual(first["call"], "t9")
+        allow = first["options"][0]["id"]
+        self.call("answer", name="w", option=allow)
+        second = self.live()["w"]["permission"]
+        self.assertEqual(second["call"], "t10")
+        with self.assertRaisesRegex(RuntimeError, "no option"):
+            self.call("answer", name="w", option=allow)
+        self.call("answer", name="w", option=second["options"][1]["id"])
+        self.state("idle")
+        self.assertIn("1000:yes1001:no", [e.get("text") for e in self.log()])
+
+    def test_cancel_replies_to_every_pending_permission(self):
+        self.call("prompt", name="w", text="ask twice")
+        self.until(lambda: sum(e["kind"] == "permission" for e in self.log()) == 2)
+        self.call("cancel", name="w")
+        self.state("idle")
+        self.assertIn("1000:-1001:-", [e.get("text") for e in self.log()])
+
+    def test_stop_during_restart_backoff(self):
+        self.config.backoff = 0.3
+        self.call("prompt", name="w", text="die")
+        self.state("crashed")
+        self.call("stop", name="w")
+        time.sleep(0.4)
+        self.assertEqual(self.live(), {})
+        self.assertEqual(self.log()[-1]["kind"], "stopped")
 
     def test_a_crashed_agent_and_a_restarted_supervisor_resume_the_session(self):
         self.state("idle")

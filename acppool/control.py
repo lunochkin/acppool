@@ -60,21 +60,48 @@ def give(app: App, name: str, item: dict, why: str = "", said: str = "") -> int:
 
 def move(app: App, name: str, item: str, to: str) -> str:
     """A queued item, or a job given and not sent yet, to another worker."""
-    src = _member(app, name)
-    dst = app.store.read().get(to)
-    if to == name or not dst or _status(app, dst) == "gone":
+    known = app.supervisor.agents()
+    snapshot = app.store.read()
+    src = pool.member(snapshot, name)
+    dst = snapshot.get(to)
+    if to == name or not dst or not known.get(to):
         raise ValueError(f"no worker {to} to move it to")
-    if src["job"] and src["job"]["name"] == item:
-        if src["job"].get("taken"):
-            raise ValueError(f"{name} has started {item}; stop it first, then give it")
-        found = src["job"]
-        pool.drop_job(app.store, name)
+    from_job = bool(src["job"] and src["job"]["name"] == item)
+    found = src["job"] if from_job else next((x for x in src["queue"] if x["name"] == item), None)
+    if found is None:
+        raise ValueError(f"{name} does not hold {item}")
+    if from_job and found.get("taken"):
+        raise ValueError(f"{name} has started {item}; stop it first, then give it")
+    fields = ("at", "taken", "await", "before", "ended") if from_job else ("at",)
+    moved = {k: v for k, v in found.items() if k not in fields}
+    immediate = pool.free(dst, known[to])
+    brief = (moved.get("brief") or app.brief(moved, to)) if immediate else None
+    with app.store.changing() as members:
+        src, dst = pool.member(members, name), pool.member(members, to)
+        if from_job:
+            if src["job"] != found:
+                raise ValueError(f"{name}'s job changed during the move")
+            src["job"] = None
+        else:
+            if found not in src["queue"]:
+                raise ValueError(f"{name}'s queue changed during the move")
+            src["queue"].remove(found)
+        if (dst["job"] and dst["job"]["name"] == item) or any(
+            q["kind"] == moved["kind"] and q["name"] == item for q in dst["queue"]
+        ):
+            raise ValueError(f"{to} already has {item}")
+        moved["at"] = pool.now()
+        if immediate and pool.free(dst, known[to]):
+            dst["job"] = {**moved, "brief": brief}
+            place = 0
+        else:
+            dst["queue"].append(moved)
+            place = len(dst["queue"])
+    if place:
+        app.record("queue", to, f"moved from {name}, {place} in its queue", {**moved, "place": place})
     else:
-        found = next((x for x in src.get("queue", []) if x["name"] == item), None)
-        if not found:
-            raise ValueError(f"{name} does not hold {item}")
-        pool.unqueue(app.store, name, item)
-    give(app, to, {k: v for k, v in found.items() if k in ("kind", "name", "note", "mode")}, f"moved from {name}")
+        app.record("assign", to, f"moved from {name}", moved)
+        push.advance(app, to)
     app.record("unqueue", name, f"{item}, moved to {to}")
     push.advance(app, name)  # its job moved away: the next queued item goes to it
     return f"{item}: moved from {name} to {to}"

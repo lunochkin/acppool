@@ -7,6 +7,7 @@ snapshot of its tree before the first attempt). A worker's `run` is the run its 
 
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -168,16 +169,35 @@ def compact_due(app: App, w: dict) -> bool:
     return bool(auto) and pct >= auto and not recent
 
 
-def next_from_queue(app: App, me: str) -> None:
+def next_from_queue(app: App, me: str) -> bool:
     """A member back for more takes the first queued item the app takes now, its brief written now; one it keeps
     waits its turn in the queue, one it drops leaves it."""
-    item, dropped = pool.pick(app.store, me, app.judge)
+    worker = app.store.read()[me]
+    queue = worker.get("queue", [])
+    if worker["job"] or worker.get("held") or not queue:
+        return False
+    item, dropped, kept = pool.select(queue, app.judge)
+    if not item and not dropped:
+        return False
+    if item:
+        brief = item.get("brief") or app.brief(item, me)
+    with app.store.changing() as members:
+        current = pool.member(members, me)
+        if current["job"] or current.get("held") or current.get("queue") != queue:
+            return False  # a control changed the queue while the app prepared the brief
+        current["queue"] = kept
+        if item:
+            current["job"] = {**item, "at": pool.now(), "brief": brief}
     for x in dropped:
         app.record("skip", me, "closed or taken before its turn", x)
     if item:
-        extra = {k: v for k, v in item.items() if k not in ("kind", "name", "at")}
-        pool.assign(app.store, me, item["kind"], item["name"], app.brief(item, me), **extra)
         app.record("assign", me, "from its queue", item)
+    return item is not None
+
+
+def _acknowledge(worker: dict, sent: list[dict]) -> None:
+    ids = {m["id"] for m in sent}
+    worker["inbox"] = [m for m in worker["inbox"] if m.get("id") not in ids]
 
 
 def advance(app: App, name: str) -> str:
@@ -203,11 +223,21 @@ def advance(app: App, name: str) -> str:
                 return "answer"
             return ""
         if w["inbox"]:
+            if any("id" not in m for m in w["inbox"]):
+                with app.store.changing() as members:
+                    inbox = pool.member(members, name)["inbox"]
+                    for message in inbox:
+                        if "id" not in message:
+                            message["id"] = uuid.uuid4().hex
+                    w["inbox"] = list(inbox)
+                if not w["inbox"]:
+                    return ""
             said = "\n\n".join(app.message(m["text"]) for m in w["inbox"])
             if w["job"] and w["job"].get("await") and not w.get("held"):  # after a clear: the job goes with what you said
                 return send_job(app, name, w, w["job"], said)
             if send(app, name, said):
-                pool.mark(app.store, name, "inbox", [])
+                with app.store.changing() as members:
+                    _acknowledge(members[name], w["inbox"])
                 return "messages"
             return ""
         if w.get("waiting"):  # a run in the background: nothing else until its process ends
@@ -243,7 +273,8 @@ def advance(app: App, name: str) -> str:
                 return "compact"
             return ""
         if not w["job"]:
-            next_from_queue(app, name)
+            if not next_from_queue(app, name):
+                return ""
             w = app.store.read()[name]
         job = w["job"]
         if not job or job.get("await"):  # one held through a clear waits for the human's next message
@@ -259,12 +290,20 @@ def run(app: Callable[[], App], every: float = 2.0, stop: threading.Event | None
         threading.Thread(target=push.run, args=(lambda: MyApp(store, supervisor),), daemon=True).start()
     """
     stop = stop or threading.Event()
+    report = on_error or (lambda error: print(f"advance: {error}", file=sys.stderr))
     while not stop.wait(every):
         try:
-            for name in app().store.read():
+            names = app().store.read()
+        except Exception as e:
+            report(e)
+            continue
+        for name in names:
+            try:
                 advance(app(), name)
-        except Exception as e:  # noqa: BLE001 - one bad read must not stop the push
-            (on_error or (lambda e: print(f"advance: {e}", file=sys.stderr)))(e)
+            except Exception as e:
+                error = RuntimeError(f"worker {name}: {e}")
+                error.__cause__ = e
+                report(error)
 
 
 def send_job(app: App, name: str, w: dict, job: dict, said: str = "") -> str:
@@ -298,6 +337,6 @@ def send_job(app: App, name: str, w: dict, job: dict, said: str = "") -> str:
             p[name]["job"].pop("await", None)
             if before is not None:
                 p[name]["job"].setdefault("before", before)
-            if said:
-                p[name]["inbox"] = []
+        if said and name in p:
+            _acknowledge(p[name], w["inbox"])
     return "job"

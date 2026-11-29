@@ -13,6 +13,7 @@ import json
 import os
 import signal
 import sys
+import uuid
 import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
@@ -172,7 +173,8 @@ class Agent:
         self.dirs = dirs or []  # folders beyond its own it may work in
         self.chrome = chrome  # Claude in Chrome: the person's own browser, so only when asked for
         self.session, self.state, self.since, self.error = session, "starting", now(), None
-        self.permission: dict | None = None
+        self.permissions: dict[str, dict] = {}
+        self.restart_task: asyncio.Task | None = None
         self.images = False  # whether its adapter reads images in a prompt, as it said on initialize
         self.loads = False  # whether its adapter loads a session, for one that cannot resume it
         self.loading = False  # a load replays the session's history: none of it is logged again
@@ -185,9 +187,10 @@ class Agent:
         self.last = {"began": None, "stop": None}  # its latest turn: when it began and how it ended (None while it runs)
 
     def public(self) -> dict:
+        permission = next(iter(self.permissions.values()), None)
         return {"agent": self.kind, "cwd": self.cwd, "env": self.env, "dirs": self.dirs, "session": self.session, "state": self.state,
                 "chrome": self.chrome, "since": self.since, "error": self.error, "usage": self.usage, "turn": self.last,
-                "permission": self.permission and {k: v for k, v in self.permission.items() if k != "rpc"}}
+                "permission": permission and {k: v for k, v in permission.items() if k != "rpc"}}
 
     def set(self, state: str, error: str | None = None) -> None:
         self.state, self.since, self.error = state, now(), error
@@ -337,10 +340,14 @@ class Agent:
             return
         self.flush()
         p = msg["params"]
-        opts = [{"id": o["optionId"], "name": o.get("name"), "kind": o.get("kind")} for o in p.get("options", [])]
-        call = p.get("toolCall") or {}  # the call it asks about: its id names it among the turn's tool calls
-        self.permission = {"rpc": msg["id"], "call": call.get("toolCallId"), "tool": call.get("title"), "options": opts}
-        self.record("permission", call=self.permission["call"], tool=self.permission["tool"], options=opts)
+        request = uuid.uuid4().hex
+        # Boards round-trip the displayed option ID. Scope it to this request even across adapter restarts.
+        opts = [{"id": f"{request}:{o['optionId']}", "name": o.get("name") or o["optionId"], "kind": o.get("kind")}
+                for o in p.get("options", [])]
+        call = p.get("toolCall") or {}
+        permission = {"id": request, "rpc": msg["id"], "call": call.get("toolCallId"), "tool": call.get("title"), "options": opts}
+        self.permissions[request] = permission
+        self.record("permission", request=request, call=permission["call"], tool=permission["tool"], options=opts)
         self.set("asking")
 
     def exited(self, code: int | None) -> None:
@@ -349,17 +356,19 @@ class Agent:
             return
         if self.state in ("busy", "asking"):
             self.last = {**self.last, "stop": "interrupted"}
-        self.permission = None
+        self.permissions.clear()
         self.failures += 1
         self.record("crashed", code=code)
         if self.failures > self.config.restarts:
             self.set("failed", f"the adapter exited ({code}) {self.config.restarts} times in a row")
             return
         self.set("crashed", f"the adapter exited ({code})")
-        spawn(self.restart())
+        self.restart_task = spawn(self.restart())
 
     async def restart(self) -> None:
         await asyncio.sleep(self.config.backoff * self.failures)
+        if self.stopping or self.sup.agents.get(self.name) is not self:
+            return
         try:
             await self.open(resume=True)
         except Exception as e:
@@ -385,6 +394,7 @@ class Agent:
             return  # exited() records it and restarts
         except Exception as e:
             self.flush()
+            self.permissions.clear()
             self.record("turn", stop="error", error=str(e))
             self.last["stop"] = "error"
             self.set("idle", str(e))
@@ -393,7 +403,7 @@ class Agent:
         models = ((r.get("_meta") or {}).get("quota") or {}).get("model_usage")
         self.record("turn", stop=r.get("stopReason"), usage=r.get("usage"), models=models, cost=self.turn_cost())
         self.last["stop"] = r.get("stopReason") or "end_turn"
-        self.permission = None
+        self.permissions.clear()
         self.set("idle")
 
     def turn_cost(self) -> float | None:
@@ -420,22 +430,24 @@ class Agent:
     async def cancel(self) -> dict:
         if self.state not in ("busy", "asking"):
             raise RuntimeError(f"{self.name} is {self.state}: nothing to cancel")
-        if self.permission:
-            await self.conn.send({"id": self.permission["rpc"], "result": {"outcome": {"outcome": "cancelled"}}})
-            self.permission = None
+        pending = list(self.permissions.values())
+        self.permissions.clear()
+        for perm in pending:
+            await self.conn.send({"id": perm["rpc"], "result": {"outcome": {"outcome": "cancelled"}}})
         await self.conn.send({"method": "session/cancel", "params": {"sessionId": self.session}})
         self.record("cancel")
         return {}
 
     async def answer(self, option: str) -> dict:
-        if not self.permission:
-            raise RuntimeError(f"{self.name} asks no permission")
-        if option not in {o["id"] for o in self.permission["options"]}:
-            raise RuntimeError(f"no option {option}")
-        await self.conn.send({"id": self.permission["rpc"], "result": {"outcome": {"outcome": "selected", "optionId": option}}})
-        self.record("answer", option=option)
-        self.permission = None
-        self.set("busy")
+        request, _, adapter_option = option.partition(":")
+        perm = self.permissions.get(request)
+        if not perm or option not in {o["id"] for o in perm["options"]}:
+            raise RuntimeError("no option for that permission request")
+        del self.permissions[request]
+        await self.conn.send({"id": perm["rpc"], "result": {"outcome": {"outcome": "selected", "optionId": adapter_option}}})
+        self.record("answer", request=request, option=adapter_option)
+        if self.state == "asking":
+            self.set("asking" if self.permissions else "busy")
         return {}
 
     async def reset(self, why: str = "clear", run: str = "") -> dict:
@@ -496,6 +508,9 @@ class Agent:
 
     async def stop(self) -> None:
         self.stopping = True
+        if self.restart_task and not self.restart_task.done():
+            self.restart_task.cancel()
+            await asyncio.gather(self.restart_task, return_exceptions=True)
         if self.conn:
             await self.conn.close()
 

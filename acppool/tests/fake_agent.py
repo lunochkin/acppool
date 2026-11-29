@@ -28,10 +28,13 @@ for line in sys.stdin:
         if text == "die": sys.exit(3)
         if text == "options": chunk(sid, json.dumps(options.get(sid, {}))); end(m["id"]); continue
         if text == "slow": slow = (m["id"], sid)
-        elif text == "ask":
-            asking = (m["id"], sid)
-            out({"id": 1000, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"toolCallId": "t9", "title": "Run x"},
-                 "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Deny", "kind": "reject_once"}]}})
+        elif text in ("ask", "ask twice"):
+            pending = {1000, 1001} if text == "ask twice" else {1000}
+            asking = (m["id"], sid, pending, text == "ask twice")
+            for rid in sorted(pending):
+                out({"id": rid, "method": "session/request_permission", "params": {"sessionId": sid,
+                     "toolCall": {"toolCallId": f"t{rid-991}", "title": "Run x"},
+                     "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Deny", "kind": "reject_once"}]}})
         else:
             out({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read a", "kind": "read", "status": "pending"}}})
             out({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}}})
@@ -46,4 +49,10 @@ for line in sys.stdin:
         out({"id": m["id"], "result": {"outcome": "injected"}})
         if slow: chunk(slow[1], "steered:" + p["prompt"][0]["text"]); end(slow[0]); slow = None
     elif method == "session/cancel" and slow: end(slow[0], "cancelled"); slow = None
-    elif m.get("id") == 1000 and asking: chunk(asking[1], "allowed:" + m["result"]["outcome"].get("optionId", "-")); end(asking[0]); asking = None
+    elif asking and m.get("id") in asking[2]:
+        asking[2].remove(m["id"])
+        label = f"{m['id']}:" if asking[3] else "allowed:"
+        chunk(asking[1], label + m["result"]["outcome"].get("optionId", "-"))
+        if not asking[2]:
+            end(asking[0])
+            asking = None
