@@ -24,8 +24,9 @@ export function StateBadge({ st, small }: { st?: string; small?: boolean }) {
 // Working is an open arc, not a dot, so it reads by its shape as well as its colour, and turns where motion is allowed
 const DOT: Record<string, string> = { asking: "bg-asking animate-pulse", blocked: "bg-asking", working: "size-2.5 border-2 border-doing border-t-transparent motion-safe:animate-spin",
   turn: "bg-ready", free: "bg-warn", away: "bg-blocked" };
-export const StateDot = ({ name, st, title }: { name: string; st: string; title?: string }) => <span title={title} className={cn("size-2 shrink-0 rounded-full ring-2 ring-offset-1 ring-offset-background", DOT[dotOf(st)])}
-  style={{ ["--tw-ring-color" as string]: `hsl(${pool().hue(name)} 55% 55%)` }} />;
+// the ring is drawn outside the dot, so the dot sits in a box that holds it: dots in a row keep apart and in line
+export const StateDot = ({ name, st, title }: { name: string; st: string; title?: string }) => <span title={title} className="grid size-4 shrink-0 place-items-center">
+  <span className={cn("size-2 rounded-full ring-2 ring-offset-1 ring-offset-background", DOT[dotOf(st)])} style={{ ["--tw-ring-color" as string]: `hsl(${pool().hue(name)} 55% 55%)` }} /></span>;
 
 // how full the worker's context is, and whether it is to be compacted
 const ktok = (n: number) => n >= 1e6 ? `${(n / 1e6).toFixed(n % 1e6 ? 1 : 0)}M` : `${Math.round(n / 1000)}k`;

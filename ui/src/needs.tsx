@@ -43,8 +43,8 @@ export function NeedRow({ w, extra, onChoose, onOpen, said, who, job }: {
   const need: Need | null = perm ? { kind: "Permission", text: <code className="text-xs">{perm.tool || "a tool"}</code>,
       actions: perm.options.map((o) => <SmallButton key={o.id} disabled={busy} variant={o.kind?.startsWith("reject") ? "outline" : "default"} onClick={() => p.act(w.name, "permit", o.id, `${w.name}: ${o.name || o.id}`)}>{o.name || o.id}</SmallButton>) }
     : q && qp ? { kind: q.parts?.length ? `${q.parts.length} questions` : "Question", text: p.rich(qp.lead || q.text || q.parts?.[0]?.text || ""),
-      actions: qp.options.map((o) => <SmallButton key={o.key} variant={o.key === qp.rec ? "default" : "outline"} title={o.text} onClick={() => choose(o.key, o.text, q.id || q.at)}>
-        <span className="max-w-[24rem] truncate">{o.key}. {p.inline(o.text)}{o.key === qp.rec ? " (recommended)" : ""}</span></SmallButton>) }
+      actions: qp.options.map((o) => <SmallButton key={o.key} className="max-w-full" variant={o.key === qp.rec ? "default" : "outline"} title={o.text} onClick={() => choose(o.key, o.text, q.id || q.at)}>
+        <span className="min-w-0 max-w-[24rem] truncate">{o.key}. {p.inline(o.text)}{o.key === qp.rec ? " (recommended)" : ""}</span></SmallButton>) }
     : w.status === "replied" ? { kind: "Your turn", text: p.rich(said || "Its reply is in its chat.") }
     : w.status === "stopped" ? { kind: "Stopped", text: w.live?.turn?.error || <>Its turn ended with {w.job ? <b>{p.inline(p.jobTitle(w.job))}</b> : "its job"} still open.</>,
       actions: <SmallButton disabled={busy} onClick={() => p.act(w.name, "continue", "", `${w.name} carries on`)}>Continue</SmallButton> }
@@ -53,10 +53,11 @@ export function NeedRow({ w, extra, onChoose, onOpen, said, who, job }: {
     : extra || null;
   if (!need) return null;
   const purple = w.status === "stopped", blue = w.status === "replied";
-  return <div className={cn("grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-lg border border-l-[3px] bg-card px-4 py-2.5 text-ui", purple ? "border-l-queued" : blue ? "border-l-ready" : "border-l-asking")}>
-    <div className="row-span-2"><button className="font-semibold hover:underline" style={who ? undefined : { color: `hsl(${p.hue(w.name)} 55% 42%)` }} onClick={() => onOpen(w.name)}>{who ?? w.name}</button>
+  // narrow, who and what sit on one line above the question, so its answers get the card's whole width
+  return <div className="@container"><div className={cn("grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-lg border border-l-[3px] bg-card px-4 py-2.5 text-ui @max-xl:grid-cols-1", purple ? "border-l-queued" : blue ? "border-l-ready" : "border-l-asking")}>
+    <div className="row-span-2 @max-xl:row-span-1 @max-xl:flex @max-xl:items-baseline @max-xl:gap-2"><button className="font-semibold hover:underline" style={who ? undefined : { color: `hsl(${p.hue(w.name)} 55% 42%)` }} onClick={() => onOpen(w.name)}>{who ?? w.name}</button>
       <div className={cn("text-xs font-medium", purple ? "text-queued" : blue ? "text-ready" : "text-asking")}>{need.kind}{q ? <>, <span title={q.at}>{ago(q.at)}</span></> : null}</div></div>
     <div className="min-w-0"><div className="line-clamp-3 leading-snug">{need.text}</div>{w.job && <div className="mt-0.5 text-xs text-muted-foreground">{job ? job(w.job) : <>on {p.inline(p.jobTitle(w.job))}</>}</div>}</div>
     <div className="flex min-w-0 flex-wrap items-center gap-1.5 [&_.bg-primary_code]:bg-primary-foreground/20 [&_.bg-primary_code]:text-current">{need.actions}
-      <SmallButton variant="ghost" className="ml-auto" onClick={() => onOpen(w.name)}>Open →</SmallButton></div></div>;
+      <SmallButton variant="ghost" className="ml-auto" onClick={() => onOpen(w.name)}>Open →</SmallButton></div></div></div>;
 }
