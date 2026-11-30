@@ -138,6 +138,12 @@ const yours = (ev: BoardEvent) => { const x = ev as BoardEvent & { text?: string
 const drafts: Record<string, string> = {};
 const boxes = new Map<string, { getState(): { text: string }; reset(): Promise<void>; setText(text: string): void }>();
 const keep = (name: string, text: string) => { if (text) drafts[name] = text; else delete drafts[name]; };
+// what is on its way to each worker, kept in the tab until the server takes it: a reload mid-send puts it back in the box
+const inFlight = (name: string, text?: string) => {
+  try { if (text === undefined) return sessionStorage.getItem(`acppool.sending.${name}`) || ""; if (text) sessionStorage.setItem(`acppool.sending.${name}`, text); else sessionStorage.removeItem(`acppool.sending.${name}`); }
+  catch { /* no storage: only the reload's safety net is lost */ }
+  return "";
+};
 
 // what is typed to a worker, taken out of its box: the note that goes with an option you choose, say
 export function takeDraft(name: string): string {
@@ -190,8 +196,9 @@ function Thread({ name, w, blocks, cwd, renderEvent, renderJob, mine = yours, ke
   const [plain, setPlain] = useState(false), [sending, setSending] = useState<string | null>(null);
   const deliver = async (text: string, how?: (t: string) => Promise<boolean>) => {
     setSending(text);
+    inFlight(name, text);
     try { return await (how ? how(text) : asking && !plain ? answerQuestion(name, w!.question!, text, `Answered ${name}`) : p.act(name, "message", text, `Sent to ${name}`)); }
-    finally { setSending(null); }
+    finally { setSending(null); inFlight(name, ""); }
   };
   const send = async (m: AppendMessage) => {
     const lines = (m.attachments || []).flatMap((a) => a.content.map((c) => c.type === "text" ? c.text : ""));
@@ -217,7 +224,9 @@ function Thread({ name, w, blocks, cwd, renderEvent, renderJob, mine = yours, ke
   });
   useEffect(() => {
     const c = runtime.thread.composer;
-    if (drafts[name]) c.setText(drafts[name]);
+    const lost = inFlight(name);
+    if (lost) inFlight(name, "");
+    if (drafts[name] || lost) c.setText([lost, drafts[name]].filter(Boolean).join("\n\n"));
     boxes.set(name, c);
     const off = c.subscribe(() => keep(name, c.getState().text));
     return () => { off(); if (boxes.get(name) === c) boxes.delete(name); };
