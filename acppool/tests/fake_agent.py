@@ -1,5 +1,5 @@
 """An ACP agent in miniature, for the tests: "slow" waits for a steer or a cancel, "ask" asks a permission, "die"
-exits, "odd" sends an update in a shape of its own before its echo, "options" says the session's config options (the value "bad" is refused; a model, grouped, and its effort are
+exits, "env NAME" says a variable of its environment, "odd" sends an update in a shape of its own before its echo, "options" says the session's config options (the value "bad" is refused; a model, grouped, and its effort are
 offered, the model's switch resetting the effort), a steer "late" finds its turn over; with --load-only it loads a session, replaying it, and cannot resume one; anything else is echoed, with a tool
 call and the usage the adapter reports."""
 import json, os, sys
@@ -36,6 +36,7 @@ for line in sys.stdin:
         sid, text = p["sessionId"], p["prompt"][0]["text"]
         if text == "die": sys.exit(3)
         if text == "options": chunk(sid, json.dumps(options.get(sid, {}))); end(m["id"]); continue
+        if text.startswith("env "): chunk(sid, os.environ.get(text[4:], "-")); end(m["id"]); continue
         if text == "odd": out({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": ["x"]}}})
         if text == "slow": slow = (m["id"], sid)
         elif text in ("ask", "ask twice"):

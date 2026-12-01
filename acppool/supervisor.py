@@ -54,6 +54,7 @@ class Kind:
     # they are set: a model before its effort, as a model switch resets the effort
     settings: dict[str, str] = dataclasses.field(default_factory=dict)
     compact: str | None = None  # the prompt that compacts a session's context, "/compact" say; none: it is never compacted
+    env: dict[str, str] = dataclasses.field(default_factory=dict)  # its adapter process's variables, over the supervisor's
 
 
 @dataclass
@@ -273,8 +274,9 @@ class Agent:
     async def open(self, resume: bool) -> None:
         self.set("starting")
         self.adapter = Connection(self.notified, self.requested, self.exited)
-        env = self.config.env(self.name, {**os.environ, **self.env})
-        await self.conn.open(self.config.kinds[self.kind].command(), self.cwd, env, self.config.logs / f"{self.name}.stderr")
+        kind = self.config.kinds[self.kind]
+        env = self.config.env(self.name, {**os.environ, **kind.env, **self.env})
+        await self.conn.open(kind.command(), self.cwd, env, self.config.logs / f"{self.name}.stderr")
         init = await self.conn.call("initialize", {"protocolVersion": PROTOCOL, "clientCapabilities": {
             "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}})
         self.images = bool(((init or {}).get("agentCapabilities") or {}).get("promptCapabilities", {}).get("image"))

@@ -1,5 +1,6 @@
 """The supervisor over a fake ACP agent: turns, steering, cancel, permissions, crashes, restarts."""
 
+import dataclasses
 import json
 import os
 import time
@@ -282,6 +283,25 @@ class Supervising(SupervisorCase):
         self.serve()
         self.until(lambda: self.live().get("d", {}).get("state") == "idle")
         self.assertEqual(self.live()["d"]["dirs"], ["/tmp"])
+
+    def test_a_kinds_variables_reach_its_adapter_and_an_agents_own_win(self):
+        self.config.kinds["vars"] = dataclasses.replace(self.fake, env={"LABEL": "kind", "OTHER": "kind"})
+        self.call("start", name="v", agent="vars", cwd=self.dir.name, env={"OTHER": "agent"})
+        self.until(lambda: self.live().get("v", {}).get("state") == "idle")
+
+        def said(name):
+            n = [e["kind"] for e in self.events_of("v")].count("turn")
+            self.call("prompt", name="v", text=f"env {name}")
+            self.until(lambda: [e["kind"] for e in self.events_of("v")].count("turn") == n + 1)
+            return [e for e in self.events_of("v") if e["kind"] == "message"][-1]["text"]
+
+        self.assertEqual(said("LABEL"), "kind")
+        self.assertEqual(said("OTHER"), "agent")
+
+    def test_claudes_requests_carry_their_own_label_unless_told_otherwise(self):
+        self.assertEqual(claude.claude(lambda: []).env, {"CLAUDE_CODE_ENTRYPOINT": claude.ENTRYPOINT})
+        self.assertEqual(claude.claude(lambda: [], entrypoint="board").env, {"CLAUDE_CODE_ENTRYPOINT": "board"})
+        self.assertEqual(claude.claude(lambda: [], entrypoint=None).env, {})
 
     def test_a_kinds_session_options_are_set_on_every_session_it_opens(self):
         self.config.kinds["opts"] = supervisor.Kind(command=self.fake.command, options={"mode": "auto", "model": "m"})
