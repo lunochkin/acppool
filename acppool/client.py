@@ -9,7 +9,7 @@ from typing import Callable
 
 from acppool.sessions import unwrapped
 
-OPS = {"status", "start", "prompt", "steer", "cancel", "answer", "reset", "reserve", "resume", "chrome", "stop"}
+OPS = {"status", "start", "prompt", "steer", "cancel", "answer", "reset", "reserve", "resume", "chrome", "settings", "stop"}
 
 
 def call(path: Path, op: str, timeout: float = 180, *, before_reset: Callable[[], None] | None = None,

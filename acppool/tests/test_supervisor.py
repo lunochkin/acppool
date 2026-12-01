@@ -303,6 +303,58 @@ class Supervising(SupervisorCase):
         self.until(lambda: self.live().get("o", {}).get("state") == "idle")
         self.assertEqual(options(), {"mode": "auto", "model": "m"})
 
+    def options_of(self, name: str) -> dict:
+        n = [e["kind"] for e in self.events_of(name)].count("turn")
+        self.call("prompt", name=name, text="options")
+        self.until(lambda: [e["kind"] for e in self.events_of(name)].count("turn") == n + 1)
+        return json.loads([e for e in self.events_of(name) if e["kind"] == "message"][-1]["text"])
+
+    def test_an_agents_settings_are_its_own_set_on_every_session_and_offered_as_the_adapter_lists_them(self):
+        self.config.kinds["set"] = supervisor.Kind(command=self.fake.command, settings={"model": "model", "effort": "effort"})
+        self.call("start", name="s", agent="set", cwd=self.dir.name, settings={"model": "big"})
+        self.until(lambda: self.live().get("s", {}).get("state") == "idle")
+        live = self.live()["s"]
+        self.assertEqual(live["settings"], {"model": "big"})
+        self.assertEqual(live["choices"]["model"]["value"], "big")
+        self.assertEqual([o["value"] for o in live["choices"]["model"]["options"]], ["auto", "big", "small"])  # groups flattened
+        self.assertEqual(live["choices"]["effort"]["value"], "medium")
+
+        self.call("settings", name="s", settings={"effort": "high"})
+        self.assertEqual(self.options_of("s"), {"model": "big", "effort": "high"})
+        self.call("settings", name="s", settings={"model": "small"})  # the switch resets the effort: it is set again
+        self.assertEqual(self.options_of("s"), {"model": "small", "effort": "high"})
+        self.call("reset", name="s")
+        self.assertEqual(self.options_of("s"), {"model": "small", "effort": "high"})
+        self.call("settings", name="s", settings={"model": ""})  # back to the adapter's default
+        self.assertEqual(self.live()["s"]["settings"], {"effort": "high"})
+        self.assertEqual(self.options_of("s"), {"model": "auto", "effort": "high"})
+
+        with self.assertRaisesRegex(RuntimeError, "no such value"):
+            self.call("settings", name="s", settings={"model": "bad"})
+        self.assertEqual(self.live()["s"]["settings"], {"effort": "high"})  # a refused value changes nothing
+        with self.assertRaisesRegex(RuntimeError, "no setting speed"):
+            self.call("settings", name="s", settings={"speed": "1"})
+
+        self.halt()
+        self.serve()  # a new adapter starts at its defaults: the settings are set again on the resumed session
+        self.until(lambda: self.live().get("s", {}).get("state") == "idle")
+        self.assertEqual(self.options_of("s"), {"effort": "high"})
+
+    def test_a_setting_refused_on_a_later_session_is_dropped_and_the_agent_kept(self):
+        self.config.kinds["set"] = supervisor.Kind(command=self.fake.command, settings={"model": "model"})
+        self.call("start", name="s", agent="set", cwd=self.dir.name)
+        self.until(lambda: self.live().get("s", {}).get("state") == "idle")
+        self.halt()
+        kept = json.loads(self.config.agents.read_text())
+        kept["s"]["settings"] = {"model": "bad"}  # as a model the adapter no longer offers
+        self.config.agents.write_text(json.dumps(kept))
+        self.serve()
+        self.until(lambda: self.live().get("s", {}).get("state") == "idle")
+        self.assertEqual(self.live()["s"]["settings"], {})
+        self.assertEqual([e["value"] for e in self.events_of("s") if e["kind"] == "setting"], ["bad"])
+        with self.assertRaisesRegex(RuntimeError, "no such value"):  # chosen at the start, it fails the start instead
+            self.call("start", name="t", agent="set", cwd=self.dir.name, settings={"model": "bad"})
+
     def test_an_option_the_adapter_refuses_fails_the_start_with_its_reason(self):
         self.config.kinds["bad"] = supervisor.Kind(command=self.fake.command, options={"model": "bad"})
         with self.assertRaisesRegex(RuntimeError, "no such value"):

@@ -9,6 +9,7 @@ from acppool.supervisor import Agent, Kind
 
 PACKAGE = "@agentclientprotocol/claude-agent-acp"
 STEER = "_session/steering"  # the adapter's extension for a message into a running turn
+SETTINGS = {"model": "model", "effort": "effort"}  # what an agent may choose, as the adapter's config options
 
 
 def meta(agent: Agent, servers: list[dict], extra: dict | None = None) -> dict:
@@ -30,7 +31,7 @@ def claude(command: Callable[[], list[str]], options: dict | None = None) -> Kin
     """The kind, run by the adapter's command line: the app knows where it installed it. `options` are Agent SDK
     options for every session."""
     return Kind(command=command, steer=STEER, meta=lambda agent, servers: meta(agent, servers, options), chrome=True, rate=rate,
-                compact="/compact")
+                compact="/compact", settings=SETTINGS)
 
 
 def installed(folder: Path, var: str = "ACPPOOL_NODE", options: dict | None = None) -> Kind:

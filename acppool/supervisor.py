@@ -50,6 +50,9 @@ class Kind:
     chrome: bool = False  # whether it runs Claude in Chrome
     rate: Callable[[dict], tuple[str, dict] | None] | None = None  # a usage update's rate-limit report: its window and what it says
     options: dict[str, str] = dataclasses.field(default_factory=dict)  # session config options set on each session it opens
+    # what an agent of the kind may choose for itself (model, effort), each to the adapter's config option, in the order
+    # they are set: a model before its effort, as a model switch resets the effort
+    settings: dict[str, str] = dataclasses.field(default_factory=dict)
     compact: str | None = None  # the prompt that compacts a session's context, "/compact" say; none: it is never compacted
 
 
@@ -208,10 +211,13 @@ class Connection:
 
 class Agent:
     def __init__(self, sup: "Supervisor", name: str, kind: str, cwd: str, env: dict | None = None,
-                 session: str | None = None, chrome: bool = False, dirs: list[str] | None = None):
+                 session: str | None = None, chrome: bool = False, dirs: list[str] | None = None, settings: dict | None = None):
         self.sup, self.name, self.kind, self.cwd, self.env = sup, name, kind, cwd, env or {}
         self.dirs = dirs or []  # folders beyond its own it may work in
         self.chrome = chrome  # Claude in Chrome: the person's own browser, so only when asked for
+        self.settings: dict[str, str] = dict(settings or {})  # its own choices, set again on every session it opens
+        self.choices: dict[str, dict] = {}  # what the adapter offers for each setting, and its value now
+        self.defaults: dict[str, str] = {}  # each setting's value as the adapter opened the session, before any choice
         self.session, self.state, self.since = session, "starting", now()
         self.error: str | None = None
         self.permissions: dict[str, dict] = {}
@@ -234,7 +240,7 @@ class Agent:
         permission = next(iter(self.permissions.values()), None)
         kind = self.config.kinds.get(self.kind)  # none: an agent kept from a configuration that had its kind
         return {"agent": self.kind, "cwd": self.cwd, "dirs": self.dirs, "session": self.session, "state": self.state,
-                "chrome": self.chrome, "compact": kind and kind.compact, "since": self.since, "error": self.error,
+                "chrome": self.chrome, "settings": self.settings, "choices": self.choices, "compact": kind and kind.compact, "since": self.since, "error": self.error,
                 "usage": self.usage, "turn": self.last,
                 "permission": permission and {k: v for k, v in permission.items() if k != "rpc"}}
 
@@ -290,7 +296,7 @@ class Agent:
                 self.record("resumed", session=self.session)
                 self.spent = None
         else:
-            self.session = await self.new_session()
+            self.session = await self.new_session(strict=True)
             self.began("start")
             self.usage, self.spent = {}, 0.0
         self.failures = 0
@@ -300,26 +306,84 @@ class Agent:
         """An earlier session taken up in this adapter: resumed, or, by an agent that cannot resume one but loads it,
         loaded, the history it replays left out of the log."""
         try:
-            await self.conn.call("session/resume", {"sessionId": session, **self.setup()})
+            self.offered(await self.conn.call("session/resume", {"sessionId": session, **self.setup()}), opening=True)
             return
         except RuntimeError as e:
             if "Method not found" not in str(e) or not self.loads:
                 raise
         self.loading = True
         try:
-            await self.conn.call("session/load", {"sessionId": session, **self.setup()})
+            self.offered(await self.conn.call("session/load", {"sessionId": session, **self.setup()}), opening=True)
         finally:
             self.loading = False
 
-    async def new_session(self) -> str:
-        session = (await self.conn.call("session/new", self.setup()))["sessionId"]
-        await self.configure(session)
-        return session
+    async def new_session(self, strict: bool = False) -> str:
+        r = await self.conn.call("session/new", self.setup())
+        self.offered(r, opening=True)
+        await self.configure(r["sessionId"], strict)
+        return r["sessionId"]
 
-    async def configure(self, session: str) -> None:
-        """The kind's session options, set again on every session: an adapter starts each at its own defaults."""
-        for option, value in self.config.kinds[self.kind].options.items():
-            await self.conn.call("session/set_config_option", {"sessionId": session, "configId": option, "value": value}, timeout=30)
+    async def configure(self, session: str, strict: bool = False) -> None:
+        """The kind's session options, then the agent's own settings, set again on every session: an adapter starts
+        each at its own defaults. A setting the adapter now refuses is dropped, the session kept; strict, it fails."""
+        kind = self.config.kinds[self.kind]
+        for option, value in kind.options.items():
+            await self.set_option(session, option, value)
+        for name, option in kind.settings.items():
+            if name not in self.settings:
+                continue
+            try:
+                await self.set_option(session, option, self.settings[name])
+            except RuntimeError as e:
+                if strict:
+                    raise
+                self.record("setting", name=name, value=self.settings.pop(name), refused=str(e))
+
+    async def set_option(self, session: str, option: str, value: str) -> None:
+        self.offered(await self.conn.call("session/set_config_option", {"sessionId": session, "configId": option, "value": value}, timeout=30))
+
+    def offered(self, got: dict | None, opening: bool = False) -> None:
+        """The settings' choices and values from the adapter's config options, in a reply or an update; opening a
+        session, the values it starts at are the defaults a setting cleared goes back to."""
+        by_id = {o.get("id"): o for o in (got or {}).get("configOptions") or []}
+        for name, option in self.config.kinds[self.kind].settings.items():
+            if not (o := by_id.get(option)):
+                continue
+            flat = [x for e in o.get("options") or [] for x in (e.get("options") if "group" in e else [e])]
+            self.choices[name] = {"value": o.get("currentValue"), "options": [
+                {"value": x["value"], "name": x.get("name") or x["value"], **({"description": x["description"]} if x.get("description") else {})}
+                for x in flat if "value" in x]}
+            if opening:
+                self.defaults[name] = o.get("currentValue")
+
+    async def choose(self, changes: dict[str, str | None]) -> dict:
+        """Its settings changed in the session now, and kept for every later one; an empty value goes back to the
+        adapter's default. Between turns only; a value the adapter refuses leaves the setting as it was."""
+        kind = self.config.kinds[self.kind]
+        if unknown := [n for n in changes if n not in kind.settings]:
+            raise RuntimeError(f"{self.name} runs {self.kind}, which has no setting {', '.join(unknown)}")
+        if self.state != "idle" or not (session := self.session):
+            raise RuntimeError(f"{self.name} is {self.state}: wait for its turn to end")
+        self.switching = True
+        try:
+            for name, option in kind.settings.items():
+                again = name != "model" and "model" in changes and name in self.settings  # a model switch resets it
+                if name not in changes and not again:
+                    continue
+                value = changes.get(name, self.settings.get(name)) or None
+                if value is None and self.defaults.get(name) is None:
+                    self.settings.pop(name, None)  # the adapter's default comes with its next session
+                    continue
+                await self.set_option(session, option, value or self.defaults[name])
+                if value is None:
+                    self.settings.pop(name, None)
+                else:
+                    self.settings[name] = value
+            self.record("settings", settings=self.settings)
+            self.sup.save()
+            return {"settings": self.settings, "choices": self.choices}
+        finally:
+            self.switching = False
 
     def began(self, why: str, **data) -> None:
         """A session's first line in the log: it cuts the log into sessions, each with why it began (start, clear,
@@ -346,6 +410,10 @@ class Agent:
         if kind in ("agent_message_chunk", "agent_thought_chunk"):
             if u.get("content", {}).get("type") == "text":
                 self.text["message" if kind == "agent_message_chunk" else "thought"].append(u["content"]["text"])
+            return
+        if kind == "config_option_update":
+            self.offered(u)
+            self.sup.save()
             return
         if kind == "usage_update":
             self.usage = {k: u[k] for k in ("used", "size", "cost") if k in u}
@@ -669,7 +737,7 @@ class Supervisor:
                 pass
         for name, a in known.items():
             agent = self.agents[name] = Agent(self, name, a["agent"], a["cwd"], a.get("env"), a.get("session"), bool(a.get("chrome")),
-                                              a.get("dirs"))
+                                              a.get("dirs"), a.get("settings"))
             agent.last = a.get("turn") or agent.last
             if a.get("state") in ("busy", "asking", "crashed"):
                 agent.record("interrupted", state=a["state"])
@@ -695,9 +763,12 @@ class Supervisor:
             kind = req.get("agent", "claude")
             if kind not in self.config.kinds:
                 raise RuntimeError(f"unknown agent {kind}")
+            if unknown := [n for n in req.get("settings") or {} if n not in self.config.kinds[kind].settings]:
+                raise RuntimeError(f"{kind} has no setting {', '.join(unknown)}")
             if not Path(req.get("cwd") or "").is_dir():
                 raise RuntimeError(f"no folder {req.get('cwd')}")
-            new = self.agents[name] = Agent(self, name, kind, req["cwd"], req.get("env"), dirs=req.get("dirs"))
+            new = self.agents[name] = Agent(self, name, kind, req["cwd"], req.get("env"), dirs=req.get("dirs"),
+                                            settings={k: v for k, v in (req.get("settings") or {}).items() if v})
             await self.opened(new, resume=False)
             if new.state == "failed":
                 del self.agents[name]
@@ -739,6 +810,8 @@ class Supervisor:
             return await agent.resume(req["session"], req.get("run") or "")
         if op == "chrome":
             return await agent.use_chrome(bool(req.get("on")))
+        if op == "settings":
+            return await agent.choose(req.get("settings") or {})
         raise RuntimeError(f"unknown op {op}")
 
     async def client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

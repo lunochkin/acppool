@@ -62,6 +62,8 @@ The Python library has no third-party runtime dependencies. Each real agent need
 | Codex | [Codex ACP adapter](https://github.com/agentclientprotocol/codex-acp) | Send a message | Resume |
 | Other ACP agents, including Goose | Register the agent command with `supervisor.Kind` | Steering if the adapter offers it | Resume or load if supported |
 
+Each Claude Code or Codex worker can have its own model and effort. Pass `settings={"model": ..., "effort": ...}` to `start`, or change them between turns with the `settings` command; an empty value returns to the adapter's default. The choices apply only to the worker's sessions, never to the agent's own configuration, and the supervisor sets them again on every new session. The values the adapter offers, and the current ones, are in the worker's `choices` in `client.agents`. For another agent, map these names to its session config options with `Kind(settings=...)`.
+
 ### Try Claude Code
 
 With Claude Code signed in and Node.js installed, run these shell commands from the repository root. The example creates a dedicated working folder for Claude.

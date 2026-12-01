@@ -11,11 +11,13 @@ from acppool.claude import STEER
 from acppool.supervisor import Kind
 
 PACKAGE = "@agentclientprotocol/codex-acp"
+SETTINGS = {"model": "model", "effort": "reasoning_effort"}  # what an agent may choose, as the adapter's config options
 
 
 def codex(command: Callable[[], list[str]], mode: str = "agent", model: str | None = None) -> Kind:
     """The kind, run by the adapter's command line; `model` one the adapter lists, else Codex's own config decides."""
-    return Kind(command=command, steer=STEER, options={"mode": mode, **({"model": model} if model else {})}, compact="/compact")
+    return Kind(command=command, steer=STEER, options={"mode": mode, **({"model": model} if model else {})}, compact="/compact",
+                settings=SETTINGS)
 
 
 def installed(folder: Path, var: str = "ACPPOOL_NODE", mode: str = "agent", model: str | None = None) -> Kind:

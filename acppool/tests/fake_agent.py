@@ -1,5 +1,6 @@
 """An ACP agent in miniature, for the tests: "slow" waits for a steer or a cancel, "ask" asks a permission, "die"
-exits, "odd" sends an update in a shape of its own before its echo, "options" says the session's config options (the value "bad" is refused), a steer "late" finds its turn over; with --load-only it loads a session, replaying it, and cannot resume one; anything else is echoed, with a tool
+exits, "odd" sends an update in a shape of its own before its echo, "options" says the session's config options (the value "bad" is refused; a model, grouped, and its effort are
+offered, the model's switch resetting the effort), a steer "late" finds its turn over; with --load-only it loads a session, replaying it, and cannot resume one; anything else is echoed, with a tool
 call and the usage the adapter reports."""
 import json, os, sys
 def out(m): sys.stdout.write(json.dumps({"jsonrpc": "2.0", **m}) + "\n"); sys.stdout.flush()
@@ -7,11 +8,16 @@ def chunk(sid, text): out({"method": "session/update", "params": {"sessionId": s
     "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
 def end(rid, stop="end_turn"): out({"id": rid, "result": {"stopReason": stop, "usage": {"totalTokens": 7}}})
 n, slow, asking, spent, options = 0, None, None, 0.0, {}
+def offered(sid):
+    cur = {"model": "auto", "effort": "medium", **options.get(sid, {})}
+    return [{"id": "model", "name": "Model", "type": "select", "currentValue": cur["model"], "options": [{"value": "auto", "name": "Auto"},
+             {"group": "more", "name": "More", "options": [{"value": "big", "name": "Big", "description": "slow"}, {"value": "small", "name": "Small"}]}]},
+            {"id": "effort", "name": "Effort", "type": "select", "currentValue": cur["effort"], "options": [{"value": v, "name": v} for v in ("low", "medium", "high")]}]
 LOAD_ONLY = "--load-only" in sys.argv  # an agent that cannot resume a session, only load it
 for line in sys.stdin:
     m = json.loads(line); method, p = m.get("method"), m.get("params") or {}
     if method == "initialize": out({"id": m["id"], "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
-    elif method == "session/new": n += 1; out({"id": m["id"], "result": {"sessionId": f"s{os.getpid()}-{n}"}})
+    elif method == "session/new": n += 1; out({"id": m["id"], "result": {"sessionId": f"s{os.getpid()}-{n}", "configOptions": offered(f"s{os.getpid()}-{n}")}})
     elif method == "session/resume" and LOAD_ONLY: out({"id": m["id"], "error": {"code": -32601, "message": "Method not found"}})
     elif method == "session/load":
         out({"method": "session/update", "params": {"sessionId": p["sessionId"], "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "old"}}}})
@@ -22,7 +28,10 @@ for line in sys.stdin:
     elif method in ("session/resume", "session/close"): out({"id": m["id"], "result": {}})
     elif method == "session/set_config_option":
         if p["value"] == "bad": out({"id": m["id"], "error": {"code": -32602, "message": "no such value"}})
-        else: options[p["sessionId"]] = {**options.get(p["sessionId"], {}), p["configId"]: p["value"]}; out({"id": m["id"], "result": {}})
+        else:
+            kept = {k: v for k, v in options.get(p["sessionId"], {}).items() if not (p["configId"] == "model" and k == "effort")}
+            options[p["sessionId"]] = {**kept, p["configId"]: p["value"]}
+            out({"id": m["id"], "result": {"configOptions": offered(p["sessionId"])}})
     elif method == "session/prompt":
         sid, text = p["sessionId"], p["prompt"][0]["text"]
         if text == "die": sys.exit(3)
