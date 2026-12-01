@@ -6,6 +6,7 @@ resets and when that was seen. Sources:
 - `agents(path)`: what the supervisor kept from its Claude agents' turns (`Config.rates`, `ratelimits.json`).
 - `statusline(path)`: a saved copy of the input Claude Code passes a status-line script (its `rate_limits`).
 - `codex()`: the ChatGPT plan's Codex limits, asked of `codex app-server` (codex-acp does not pass them on).
+- `grok()`: the Grok plan's weekly limit, asked of `grok usage --json`.
 
 `current(...)` merges readings of one plan: per window, the latest, and none for a window that has reset since.
 `row` and `keep` build a history of readings, and `forecast` projects a window to its reset from it.
@@ -178,6 +179,43 @@ def codex(command: list[str] | None = None, timeout: float = 20) -> dict[str, Li
             except OSError:
                 pass
     return {}
+
+
+def from_grok(report: dict, seen: float) -> dict[str, Limit]:
+    """Grok's `usage --json`: one weekly window, its share (`usedPercent`) and when it resets."""
+    if not isinstance(report, dict) or report.get("status") not in (None, "ok"):
+        return {}
+    pct = _number(report.get("usedPercent"))
+    if pct is None or report.get("period") != "weekly":
+        return {}
+    return {"seven_day": Limit("seven_day", round(pct, 1), _epoch(report.get("resetsAt")), seen, "grok")}
+
+
+def grok(command: list[str] | None = None, timeout: float = 20) -> dict[str, Limit]:
+    """Ask `grok usage --json` for the plan's weekly limit. It starts the CLI: call it to sample, not per page."""
+    if command is None:
+        from acppool.grok import exe
+        found = exe()
+        if not found:
+            return {}
+        command = [found, "usage", "--json"]
+    try:
+        p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return {}
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        return {}
+    if p.returncode != 0 or not (out or "").strip():
+        return {}
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return {}
+    return from_grok(data, time.time()) if isinstance(data, dict) else {}
 
 
 def current(*readings: dict[str, Limit], now: float | None = None) -> dict[str, Limit]:

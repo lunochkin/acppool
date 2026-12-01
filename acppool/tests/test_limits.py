@@ -84,6 +84,25 @@ class Limits(unittest.TestCase):
         self.assertEqual(limits.codex([sys.executable, "-I", str(silent)], timeout=0.5), {})
         self.assertEqual(limits.codex([str(self.dir / "no-such-codex")]), {})
 
+    def test_grok_reports_one_weekly_window(self):
+        got = limits.from_grok({"status": "ok", "plan": "Premium", "period": "weekly", "usedPercent": 2.751,
+                                "resetsAt": "2026-12-08T16:20:40Z"}, 50.0)
+        self.assertEqual(got, {"seven_day": Limit("seven_day", 2.8, 1796746840, 50.0, "grok")})
+        self.assertEqual(limits.from_grok({"status": "ok", "period": "weekly", "usedPercent": 0, "resetsAt": 7}, 1),
+                         {"seven_day": Limit("seven_day", 0.0, 7, 1.0, "grok")})
+        for report in ({"status": "error", "period": "weekly", "usedPercent": 1},
+                       {"status": "ok", "period": "daily", "usedPercent": 1},
+                       {"status": "ok", "period": "weekly", "usedPercent": True},
+                       {"usedPercent": 1}):
+            self.assertEqual(limits.from_grok(report, 1), {})
+
+    def test_grok_is_asked_through_its_cli(self):
+        script = self.write("grok.py", 'print(\'{"status": "ok", "period": "weekly", "usedPercent": 4, "resetsAt": 1796385600}\')')
+        got = limits.grok([sys.executable, "-I", str(script)], timeout=10)
+        self.assertEqual({k: (v.pct, v.resets) for k, v in got.items()}, {"seven_day": (4.0, 1796385600)})
+        self.assertEqual(limits.grok([str(self.dir / "no-such-grok")]), {})
+        self.assertEqual(limits.grok([sys.executable, "-I", "-c", "import sys; sys.exit(1)"]), {})
+
     def test_current_takes_each_windows_latest_and_drops_one_that_reset(self):
         line = {"seven_day": Limit("seven_day", 26, 900, 300.0, "statusline"),
                 "five_hour": Limit("five_hour", 9, 400, 300.0, "statusline")}
