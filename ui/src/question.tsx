@@ -51,8 +51,10 @@ function QuestionSet({ q, onAnswers, extra }: { q: Q & { parts: QPart[] } } & An
   const put = <T,>(xs: T[], i: number, x: T) => xs.map((y, j) => j === i ? x : y);
   return (
     <div className="mt-1 grid gap-2.5">{q.text && <div className="grid gap-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5">{p.md(q.text)}</div>}
-      {parts.map((x, i) => <section key={i} className="grid gap-1.5">
-        <div className="grid grid-cols-[1.25rem_1fr] gap-1 text-sm leading-snug"><b>{i + 1}.</b><div>{p.rich(x.text)}</div></div>
+      {parts.map((x, i) => <section key={i} className="grid min-w-0 gap-2 border-t pt-3">
+        <div className="grid grid-cols-[1.25rem_minmax(0,1fr)] gap-1 text-sm leading-relaxed">
+          <b>{i + 1}.</b><div className="max-w-prose break-words [&_li+li]:mt-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5">{p.md(x.text)}</div>
+        </div>
         <div className="grid gap-1 pl-5">{x.options.map((o) => { const on = !own[i].trim() && picks[i] === o.key, isRec = o.key === q.parts[i].recommend;
           return <button key={o.key} type="button" disabled={!onAnswers} aria-pressed={on} onClick={() => { setPicks(put(picks, i, o.key)); setOwn(put(own, i, "")); }}
             className={cn("grid grid-cols-[1.5rem_1fr] items-start gap-2 rounded-lg border bg-card px-2.5 py-1.5 text-left disabled:cursor-default", onAnswers && "hover:border-foreground/40", on && "border-primary ring-1 ring-primary")}>
