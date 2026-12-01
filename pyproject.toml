@@ -1,13 +1,13 @@
 [project]
 name = "acppool"
 version = "0.4.0"
-description = "A worker pool for coding agents (Claude Code, Codex, any ACP agent), steered by a human."
+description = "A worker pool for coding agents (Claude Code, Codex, Grok, any ACP agent), steered by a human."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 dependencies = []
 authors = [{ name = "Maksim Lunochkin", email = "maksim@lunochkin.com" }]
-keywords = ["agent-client-protocol", "acp", "coding-agents", "claude-code", "codex", "human-in-the-loop"]
+keywords = ["agent-client-protocol", "acp", "coding-agents", "claude-code", "codex", "grok", "human-in-the-loop"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",

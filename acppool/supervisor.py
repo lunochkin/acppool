@@ -46,6 +46,7 @@ class Kind:
     """An agent kind: its adapter's command line, and what the adapter offers beyond ACP."""
     command: Callable[[], list[str]]
     steer: str | None = None  # the extension method that sends a message into a running turn
+    steer_params: Callable[[str | None, list[dict]], dict] | None = None  # that message's params; none: the Claude adapter's
     meta: Callable[["Agent", list[dict]], dict] | None = None  # a session's _meta, from the agent and its MCP servers
     chrome: bool = False  # whether it runs Claude in Chrome
     rate: Callable[[dict], tuple[str, dict] | None] | None = None  # a usage update's rate-limit report: its window and what it says
@@ -580,15 +581,19 @@ class Agent:
     async def steer(self, text: str) -> dict:
         if self.state not in ("busy", "asking"):
             raise RuntimeError(f"{self.name} is {self.state}: send it a prompt instead")
-        if not (method := self.config.kinds[self.kind].steer):
+        kind = self.config.kinds[self.kind]
+        if not (method := kind.steer):
             raise RuntimeError(f"{self.name} runs {self.kind}, which takes no message during a turn")
-        # a turn that just ended takes no steer: the adapter is told not to start one itself, and the app queues the message
-        r = await self.conn.call(method, {"sessionId": self.session, "prompt": self.config.prompt(text, self.images),
-                                          "_meta": {"steering": {"idleBehavior": "promptRequired"}}}, timeout=60)
-        if r.get("outcome") not in (None, "injected"):
-            raise RuntimeError(f"{self.name} took no message: {r.get('reason') or r.get('outcome')}")
-        self.record("steer", text=text, outcome=r.get("outcome"))
-        return {"outcome": r.get("outcome")}
+        blocks = self.config.prompt(text, self.images)
+        # a turn that just ended takes no steer: the Claude adapter is told not to start one, and the app queues the message
+        params = kind.steer_params(self.session, blocks) if kind.steer_params else {
+            "sessionId": self.session, "prompt": blocks, "_meta": {"steering": {"idleBehavior": "promptRequired"}}}
+        r = await self.conn.call(method, params, timeout=60)
+        outcome = r["status"] if "status" in r else r.get("outcome")  # Grok says queued; the Claude adapter says injected
+        if outcome not in (None, "injected", "queued"):
+            raise RuntimeError(f"{self.name} took no message: {r.get('reason') or outcome}")
+        self.record("steer", text=text, outcome=outcome)
+        return {"outcome": outcome}
 
     async def cancel(self) -> dict:
         if self.state not in ("busy", "asking"):

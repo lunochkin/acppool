@@ -60,9 +60,10 @@ The Python library has no third-party runtime dependencies. Each real agent need
 | --- | --- | --- | --- |
 | Claude Code | [Claude ACP adapter](https://github.com/agentclientprotocol/claude-agent-acp) | Send a message | Resume |
 | Codex | [Codex ACP adapter](https://github.com/agentclientprotocol/codex-acp) | Send a message | Resume |
+| Grok | the `grok` CLI (`grok agent --no-leader stdio`) | Send a message | Resume |
 | Other ACP agents, including Goose | Register the agent command with `supervisor.Kind` | Steering if the adapter offers it | Resume or load if supported |
 
-Each Claude Code or Codex worker can have its own model and effort. Pass `settings={"model": ..., "effort": ...}` to `start`, or change them between turns with the `settings` command; an empty value returns to the adapter's default. The choices apply only to the worker's sessions, never to the agent's own configuration, and the supervisor sets them again on every new session. The values the adapter offers, and the current ones, are in the worker's `choices` in `client.agents`. For another agent, map these names to its session config options with `Kind(settings=...)`.
+Each Claude Code, Codex, or Grok worker can have its own model and effort. Pass `settings={"model": ..., "effort": ...}` to `start`, or change them between turns with the `settings` command; an empty value returns to the adapter's default. The choices apply only to the worker's sessions, never to the agent's own configuration, and the supervisor sets them again on every new session. The values the adapter offers, and the current ones, are in the worker's `choices` in `client.agents`. For another agent, map these names to its session config options with `Kind(settings=...)`.
 
 ### Try Claude Code
 
@@ -82,6 +83,22 @@ give cleo Use the ask tool to ask me which language to use, then write hello.py 
 ```
 
 The board prints the numbered `answer` command when Cleo asks. acppool forwards the permission requests the adapter issues. The example Claude configuration pre-allows Bash, Write, and Edit, so those tools can run without a prompt. [Example tool policy](examples/agentd.py)
+
+### Try Grok
+
+With the Grok CLI signed in (`grok login`, or `XAI_API_KEY` set), run these from the repository root.
+
+```sh
+mkdir -p /tmp/acppool-grok-demo
+python3 examples/board.py
+```
+
+```text
+join grok /tmp/acppool-grok-demo gio
+give gio Use the ask tool to ask me which language to use, then write hello.py in that language.
+```
+
+Grok asks before a tool runs. `grok.grok(yolo=True)` approves them. Its effort setting is `reasoning_effort`.
 
 ## Integrate with your app
 

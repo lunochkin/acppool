@@ -59,6 +59,11 @@ for line in sys.stdin:
     elif method == "_session/steering":
         out({"id": m["id"], "result": {"outcome": "injected"}})
         if slow: chunk(slow[1], "steered:" + p["prompt"][0]["text"]); end(slow[0]); slow = None
+    elif method == "_x.ai/interject" and p.get("text") == "late":
+        out({"id": m["id"], "result": {"status": "notQueued", "reason": "noRunningTurn"}})
+    elif method == "_x.ai/interject":
+        out({"id": m["id"], "result": {"status": "queued"}})
+        if slow: chunk(slow[1], "steered:" + p.get("text", "")); end(slow[0]); slow = None
     elif method == "session/cancel" and slow: end(slow[0], "cancelled"); slow = None
     elif asking and m.get("id") in asking[2]:
         asking[2].remove(m["id"])

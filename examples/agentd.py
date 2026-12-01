@@ -1,4 +1,4 @@
-"""The example board's supervisor: its state in examples/.board, two agent kinds, and the pool's own MCP tools (ask,
+"""The example board's supervisor: its state in examples/.board, its agent kinds, and the pool's own MCP tools (ask,
 wait) given to every session. The board starts it when none answers; it outlives the board, and so do its turns.
 
     python3 examples/agentd.py
@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))  # acppool itself, uninstalled
 
-from acppool import claude, supervisor
+from acppool import claude, grok, supervisor
 from acppool.tests.base import FAKE
 from acppool.uploads import Uploads
 
@@ -22,6 +22,7 @@ KINDS = {
     # npm install in examples/acp once. The worker leaves out your own Claude Code settings and CLAUDE.md, so it acts
     # the same on any machine, and may run commands and write files in its folder without asking.
     "claude": claude.installed(ROOT / "acp", options={"settingSources": ["project"], "allowedTools": ["Bash", "Write", "Edit"]}),
+    "grok": grok.grok(),  # the grok CLI, signed in or with XAI_API_KEY; it asks before a tool runs
     "fake": supervisor.Kind(command=lambda: [sys.executable, str(FAKE)], steer="_session/steering"),  # echoes; no setup
     "demo": supervisor.Kind(command=lambda: [sys.executable, str(ROOT / "demo_agent.py")]),  # plays a short scripted job, for demos
 }

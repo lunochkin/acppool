@@ -381,6 +381,39 @@ class Supervising(SupervisorCase):
             self.call("start", name="b", agent="bad", cwd=self.dir.name)
         self.assertNotIn("b", self.live())  # a start that fails leaves no agent behind
 
+    def test_grok_is_its_own_cli_and_a_message_during_its_turn_is_an_interjection(self):
+        from acppool import grok
+        os.environ["ACPPOOL_GROK_TEST"] = "/tmp/grok-bin"
+        try:
+            k = grok.grok(var="ACPPOOL_GROK_TEST", model="grok-4.7")
+            self.assertEqual(k.command(), ["/tmp/grok-bin", "agent", "--no-leader", "stdio"])
+        finally:
+            del os.environ["ACPPOOL_GROK_TEST"]
+        with self.assertRaisesRegex(RuntimeError, "no grok"):
+            grok.argv(None, "ACPPOOL_GROK")
+        plain = grok.grok(lambda: ["g"])
+        self.assertEqual((plain.steer, plain.compact, plain.settings["effort"]), ("_x.ai/interject", "/compact", "reasoning_effort"))
+        self.assertIsNone(plain.meta)
+        self.assertEqual(plain.steer_params("s", [{"type": "text", "text": "hi"}, {"type": "image", "data": "x"}]),
+                         {"sessionId": "s", "text": "hi", "content": [{"type": "text", "text": "hi"}, {"type": "image", "data": "x"}]})
+        yolo = grok.grok(lambda: ["g"], yolo=True)
+        agent = supervisor.Agent(supervisor.Supervisor(self.config), "x", "grok", self.dir.name)
+        self.config.kinds["grok"] = yolo
+        self.assertEqual(agent.setup()["_meta"], {"yoloMode": True})
+
+        self.config.kinds["grok"] = grok.grok(self.fake.command)
+        self.call("start", name="g", agent="grok", cwd=self.dir.name)
+        self.until(lambda: self.live().get("g", {}).get("state") == "idle")
+        self.call("prompt", name="g", text="slow")
+        self.until(lambda: self.live()["g"]["state"] == "busy")
+        self.assertEqual(self.call("steer", name="g", text="now")["outcome"], "queued")
+        self.until(lambda: self.live()["g"]["state"] == "idle")
+        self.assertIn("steered:now", [e.get("text") for e in self.events_of("g")])
+        self.call("prompt", name="g", text="slow")
+        self.until(lambda: self.live()["g"]["state"] == "busy")
+        with self.assertRaisesRegex(RuntimeError, "noRunningTurn"):
+            self.call("steer", name="g", text="late")
+
     def test_codex_works_in_its_folder_and_is_steered_as_claude_is(self):
         from acppool import codex
         k = codex.codex(lambda: ["codex-acp"])

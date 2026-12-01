@@ -4,7 +4,7 @@ its brief is its text.
 
     python3 examples/board.py
 
-    join <kind> <folder> [name]  a worker running claude or fake, in that folder
+    join <kind> <folder> [name]  a worker running claude, grok or fake, in that folder
     give <worker> <text>     a job; queued when the worker is busy
     answer <worker> <question-number> <text>   the answer to its question
     allow <worker> <option>  the answer to a permission it asks
