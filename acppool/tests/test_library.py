@@ -642,8 +642,8 @@ class Library(unittest.TestCase):
         app = push.App(store, sup)
         w = pool.join(store, set(), "/tmp", names=["w"])
         sup.call.return_value = {}
-        sup.agents.return_value = {w: {"state": "idle", "agent": "goose", "compact": None}}
-        with self.assertRaisesRegex(ValueError, "goose that has no compaction"):
+        sup.agents.return_value = {w: {"state": "idle", "agent": "custom", "compact": None}}
+        with self.assertRaisesRegex(ValueError, "custom that has no compaction"):
             control.compact(app, w)
         pool.mark(store, w, "compactDue", True)
         self.assertEqual(push.advance(app, w), "")
